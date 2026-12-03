@@ -3,25 +3,193 @@ use valk.time
 
 @ignore_access
 
-// Starts the text of a date `value_from` makes, which `encode` writes without quotes. No text a
-// program writes starts with it.
-value DATE_MARK ("\x00toml date\x00")
+// Direct typed decoding from `View` (and lossless `toml.Value`) into `T` without materializing
+// an intermediate `json.Value` tree.
 
-// `value` as `T`; a value that does not fit throws `.type` naming the key at `path`
-fn value_to[T](value: json.Value, path: String) T !Error {
-    #if T.$is_nullable
-    if value.is_null : return null
-    return value_to[T.$nonnull](value, path) !>
-    #elif T.$is_type_of(time.DateTime)
-    let text = value.is_string ? value.string : ""
-    return parse_datetime(text) ?! throw .type("'" + path + "' should be a date, or a date and time")
-    #elif T.$has_method(from_toml_value)
-    return T.from_toml_value(value, path) !>
-    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
-    return value.to_type[T]() ! throw .type("'" + path + "' should be " + expected_kind[T]())
+fn integer_fits[T](value: int) bool $inline {
+    #if T.$is_signed
+    return value >= T.$min.to(int) && value <= T.$max.to(int)
     #else
-    if !value.is_object : throw .type("'" + path + "' should be a table")
-    let source = value.object
+    return value >= 0 && value.to(uint) <= T.$max.to(uint)
+    #end
+}
+
+fn view_to[T](v: View, path: String, deny_unknown_fields: bool) T !Error {
+    #if T.$is_nullable
+    if v.is_missing : return null
+    return view_to[T.$nonnull](v, path, deny_unknown_fields) !>
+    #elif T.$is_type_of(View)
+    return v
+    #elif T.$is_type_of(Value)
+    return v.to_value()
+    #elif T.$is_type_of(json.Value)
+    return v.to_json()
+    #elif T.$is_type_of(Date)
+    return v.date_value() ! throw .type("'" + path + "' should be a TOML local date")
+    #elif T.$is_type_of(Time)
+    return v.time_value() ! throw .type("'" + path + "' should be a TOML local time")
+    #elif T.$is_type_of(LocalDateTime)
+    return v.local_datetime_value() ! throw .type("'" + path + "' should be a TOML local date-time")
+    #elif T.$is_type_of(OffsetDateTime)
+    return v.offset_datetime_value() ! throw .type("'" + path + "' should be a TOML offset date-time")
+    #elif T.$is_type_of(time.DateTime)
+    return v.datetime_value() ! throw .type("'" + path + "' should be a date, or a date and time")
+    #elif T.$has_method(from_toml)
+    return T.from_toml(v.to_value()) !>
+    #elif T.$has_method(from_toml_string)
+    let text = v.string_value() ! throw .type("'" + path + "' should be a string")
+    return T.from_toml_string(text) !>
+    #elif T.$has_method(_toml_from_view)
+    return T._toml_from_view(v, path, deny_unknown_fields) !>
+    #elif T.$is_enum && T.$is_integer
+    let num = v.int_value() ! throw .type("'" + path + "' should be an integer enum value")
+    each T.items() as item {
+        if item.to(int) == num : return item
+    }
+    throw .type("'" + path + "' is not a valid enum value")
+    #elif T.$is_enum
+    let text = v.string_value() ! throw .type("'" + path + "' should be a string enum value")
+    each T.items() as item {
+        if item.to(String) == text : return item
+    }
+    throw .type("'" + path + "' is not a valid enum value")
+    #elif T.$is_type_of(String)
+    return v.string_value() ! throw .type("'" + path + "' should be a string")
+    #elif T.$is_integer
+    let num = v.int_value() ! throw .type("'" + path + "' should be an integer that fits the field")
+    if !integer_fits[T](num) : throw .type("'" + path + "' should be an integer that fits the field")
+    return num.to(T)
+    #elif T.$is_float
+    let num = v.float_value() ! throw .type("'" + path + "' should be a number")
+    let converted = num.to(T)
+    if size_of(T) == 4 && num == num {
+        let diff = converted.to(float) - converted.to(float)
+        if diff != diff : throw .type("'" + path + "' should be a number")
+    }
+    return converted
+    #elif T.$is_bool
+    return v.bool_value() ! throw .type("'" + path + "' should be true or false")
+    #elif T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
+    return v.to_json().to_type[T]() ! throw .type("'" + path + "' should be " + expected_kind[T]())
+    #else
+    if !v.is_table : throw .type("'" + path + "' should be a table")
+    if deny_unknown_fields {
+        let tbl = v.doc.tables[v.node().a.to(uint)]
+        each tbl.entries as entry {
+            let known = false
+            #loop properties T as prop
+            #if prop.$tag("toml") != "-"
+            if entry.key == prop.$tag("toml", prop.name) : known = true
+            #end
+            #end
+            if !known {
+                let bad_key = path.is_empty() ? entry.key : path + "." + entry.key
+                throw .type("'" + bad_key + "' is an unknown field")
+            }
+        }
+    }
+    let result = T {
+        #loop properties T as prop
+        prop: <{
+            #if prop.$tag("toml") == "-"
+            #if prop.$has_default_value
+            return prop.$default_value
+            #else
+            #error "Skipped TOML property has no default value"
+            #end
+            #else
+            let name = prop.$tag("toml", prop.name)
+            let key = path.is_empty() ? name : path + "." + name
+            #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            let field = v.get_required(name) ! return prop.$default_value
+            return view_to[prop](field, key, deny_unknown_fields) !>
+            #else
+            let field = v.get_required(name) ! throw .type("'" + key + "' is missing")
+            return view_to[prop](field, key, deny_unknown_fields) !>
+            #end
+            #end
+        }
+        #end
+    }
+    return result
+    #end
+}
+
+fn toml_value_to_type[T](val: Value, path: String, deny_unknown_fields: bool) T !Error {
+    #if T.$is_nullable
+    return toml_value_to_type[T.$nonnull](val, path, deny_unknown_fields) !>
+    #elif T.$is_type_of(Value)
+    return val
+    #elif T.$is_type_of(json.Value)
+    return val.to_json()
+    #elif T.$is_type_of(Date)
+    return val.as_date() ! throw .type("'" + path + "' should be a TOML local date")
+    #elif T.$is_type_of(Time)
+    return val.as_time() ! throw .type("'" + path + "' should be a TOML local time")
+    #elif T.$is_type_of(LocalDateTime)
+    return val.as_local_datetime() ! throw .type("'" + path + "' should be a TOML local date-time")
+    #elif T.$is_type_of(OffsetDateTime)
+    return val.as_offset_datetime() ! throw .type("'" + path + "' should be a TOML offset date-time")
+    #elif T.$is_type_of(time.DateTime)
+    match val {
+        .date(d) => return d.to_datetime() ! throw .type("'" + path + "' should be a date, or a date and time")
+        .local_datetime(dt) => return dt.to_datetime() ! throw .type("'" + path + "' should be a date, or a date and time")
+        .offset_datetime(dt) => return dt.to_datetime() ! throw .type("'" + path + "' should be a date, or a date and time")
+        default => throw .type("'" + path + "' should be a date, or a date and time")
+    }
+    #elif T.$has_method(from_toml)
+    return T.from_toml(val) !>
+    #elif T.$has_method(from_toml_string)
+    let text = val.as_string() ! throw .type("'" + path + "' should be a string")
+    return T.from_toml_string(text) !>
+    #elif T.$has_method(_toml_from_value)
+    return T._toml_from_value(val, path, deny_unknown_fields) !>
+    #elif T.$is_enum && T.$is_integer
+    let num = val.as_int() ! throw .type("'" + path + "' should be an integer enum value")
+    each T.items() as item {
+        if item.to(int) == num : return item
+    }
+    throw .type("'" + path + "' is not a valid enum value")
+    #elif T.$is_enum
+    let text = val.as_string() ! throw .type("'" + path + "' should be a string enum value")
+    each T.items() as item {
+        if item.to(String) == text : return item
+    }
+    throw .type("'" + path + "' is not a valid enum value")
+    #elif T.$is_type_of(String)
+    return val.as_string() ! throw .type("'" + path + "' should be a string")
+    #elif T.$is_integer
+    let num = val.as_int() ! throw .type("'" + path + "' should be an integer that fits the field")
+    if !integer_fits[T](num) : throw .type("'" + path + "' should be an integer that fits the field")
+    return num.to(T)
+    #elif T.$is_float
+    let num = val.as_float() ! throw .type("'" + path + "' should be a number")
+    let converted = num.to(T)
+    if size_of(T) == 4 && num == num {
+        let diff = converted.to(float) - converted.to(float)
+        if diff != diff : throw .type("'" + path + "' should be a number")
+    }
+    return converted
+    #elif T.$is_bool
+    return val.as_bool() ! throw .type("'" + path + "' should be true or false")
+    #elif T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
+    return val.to_json().to_type[T]() ! throw .type("'" + path + "' should be " + expected_kind[T]())
+    #else
+    let source = val.as_table() ! throw .type("'" + path + "' should be a table")
+    if deny_unknown_fields {
+        each source as _, k {
+            let known = false
+            #loop properties T as prop
+            #if prop.$tag("toml") != "-"
+            if k == prop.$tag("toml", prop.name) : known = true
+            #end
+            #end
+            if !known {
+                let bad_key = path.is_empty() ? k : path + "." + k
+                throw .type("'" + bad_key + "' is an unknown field")
+            }
+        }
+    }
     let result = T {
         #loop properties T as prop
         prop: <{
@@ -36,11 +204,10 @@ fn value_to[T](value: json.Value, path: String) T !Error {
             let key = path.is_empty() ? name : path + "." + name
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
             let field = source.get(name) ! return prop.$default_value
-            if field.is_null : return prop.$default_value
-            return value_to[prop](field, key) !>
+            return toml_value_to_type[prop](field, key, deny_unknown_fields) !>
             #else
             let field = source.get(name) ! throw .type("'" + key + "' is missing")
-            return value_to[prop](field, key) !>
+            return toml_value_to_type[prop](field, key, deny_unknown_fields) !>
             #end
             #end
         }
@@ -54,6 +221,16 @@ fn is_empty_value(data: $T) bool {
     #if T.$is_nullable
     if !isset(data) : return true
     return is_empty_value(data)
+    #elif T.$is_type_of(Value)
+    match data {
+        .string(s) => return s.bytes == 0
+        .int(n) => return n == 0
+        .float(f) => return f == 0.0
+        .bool(b) => return !b
+        .array(a) => return a.length == 0
+        .table(t) => return t.length == 0
+        default => return false
+    }
     #elif T.$is_type_of(json.Value)
     if data.is_null : return true
     if data.is_string : return data.string.bytes == 0
@@ -82,63 +259,23 @@ fn is_empty_value(data: $T) bool {
     #end
 }
 
-// `data` as a JSON value, as `json.from` makes it, with its dates marked for `encode`. `stack`
-// holds the objects being written, so one that holds itself becomes "(recursion)" as there.
-fn value_from(data: $T, stack: Array[uint]) json.Value {
-    #if T.$is_nullable
-    if !isset(data) : return null
-    return value_from(data, stack)
-    #elif T.$is_type_of(time.DateTime)
-    return json.new_string(DATE_MARK + data.to_iso8601())
-    #elif T.$has_method(to_toml_value)
-    return data.to_toml_value(stack)
-    #elif T.$has_method(to_json_string)
-    return json.new_string(data.to_json_string())
-    #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
-    return json.from(data)
-    #else
-    #if T.$is_pointer
-    @unsafe
-    let node = data.@cast(ptr).@cast(uint)
-    if stack.contains(node) : return json.new_string("(recursion)")
-    stack.append(node)
-    #end
-    let values = Map[json.Value]{}
-    #loop object data as prop
-    #if prop.$tag("toml") != "-"
-    #if prop.$has_tag("omitempty")
-    if !is_empty_value(prop) {
-        values.set(prop.$tag("toml", prop.name), value_from(prop, stack))
-    }
-    #else
-    values.set(prop.$tag("toml", prop.name), value_from(prop, stack))
-    #end
-    #end
-    #end
-    #if T.$is_pointer
-    stack.pop_last() _
-    #end
-    return json.new_object(values)
-    #end
-}
-
 extend Array[TOML_ITEM] {
-    - fn to_toml_value(stack: Array[uint]) json.Value {
-        #if TOML_ITEM.$is_raw_pointer
-        @unsafe
-        #end
-        let result = Array[json.Value]{}
-        each this as item {
-            result.append(value_from(item, stack))
+    - static fn _toml_from_view(v: View, path: String, deny_unknown_fields: bool) SELF !Error {
+        if !v.is_array : throw .type("'" + path + "' should be an array")
+        let arr = v.doc.arrays[v.node().a.to(uint)]
+        let result = SELF.new()
+        each arr.items as item_id, index {
+            let item_view = View { doc: v.doc, index: item_id }
+            result.append(view_to[TOML_ITEM](item_view, path + "[" + index + "]", deny_unknown_fields) !>)
         }
-        return json.new_array(result)
+        return result
     }
 
-    - static fn from_toml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_array : throw .type("'" + path + "' should be an array")
+    - static fn _toml_from_value(val: Value, path: String, deny_unknown_fields: bool) SELF !Error {
+        let arr = val.as_array() ! throw .type("'" + path + "' should be an array")
         let result = SELF.new()
-        each value.array as item, index {
-            result.append(value_to[TOML_ITEM](item, path + "[" + index + "]") !>)
+        each arr as item, index {
+            result.append(toml_value_to_type[TOML_ITEM](item, path + "[" + index + "]", deny_unknown_fields) !>)
         }
         return result
     }
@@ -146,39 +283,48 @@ extend Array[TOML_ITEM] {
 
 extend HashMap[TOML_KEY, TOML_VALUE] {
     #if TOML_KEY.$is_type_of(String)
-    - fn to_toml_value(stack: Array[uint]) json.Value {
-        let result = Map[json.Value]{}
-        each this as item, key {
-            result.set(key, value_from(item, stack))
+    - static fn _toml_from_view(v: View, path: String, deny_unknown_fields: bool) SELF !Error {
+        if !v.is_table : throw .type("'" + path + "' should be a table")
+        let tbl = v.doc.tables[v.node().a.to(uint)]
+        let result = SELF.new()
+        each tbl.entries as entry {
+            let item_path = path.is_empty() ? entry.key : path + "." + entry.key
+            let item_view = View { doc: v.doc, index: entry.value_node }
+            result.set(entry.key, view_to[TOML_VALUE](item_view, item_path, deny_unknown_fields) !>)
         }
-        return json.new_object(result)
+        return result
     }
 
-    - static fn from_toml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_object : throw .type("'" + path + "' should be a table")
+    - static fn _toml_from_value(val: Value, path: String, deny_unknown_fields: bool) SELF !Error {
+        let tbl = val.as_table() ! throw .type("'" + path + "' should be a table")
         let result = SELF.new()
-        each value.object as item, key {
+        each tbl as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
-            result.set(key, value_to[TOML_VALUE](item, item_path) !>)
+            result.set(key, toml_value_to_type[TOML_VALUE](item, item_path, deny_unknown_fields) !>)
         }
         return result
     }
     #elif TOML_KEY.$is_integer && !TOML_KEY.$is_enum
-    - fn to_toml_value(stack: Array[uint]) json.Value {
-        let result = Map[json.Value]{}
-        each this as item, key {
-            result.set(key.to_string(), value_from(item, stack))
+    - static fn _toml_from_view(v: View, path: String, deny_unknown_fields: bool) SELF !Error {
+        if !v.is_table : throw .type("'" + path + "' should be a table")
+        let tbl = v.doc.tables[v.node().a.to(uint)]
+        let result = SELF.new()
+        each tbl.entries as entry {
+            let item_path = path.is_empty() ? entry.key : path + "." + entry.key
+            let number = entry.key.to(TOML_KEY) ! throw .type("'" + item_path + "' should have an integer key")
+            let item_view = View { doc: v.doc, index: entry.value_node }
+            result.set(number, view_to[TOML_VALUE](item_view, item_path, deny_unknown_fields) !>)
         }
-        return json.new_object(result)
+        return result
     }
 
-    - static fn from_toml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_object : throw .type("'" + path + "' should be a table")
+    - static fn _toml_from_value(val: Value, path: String, deny_unknown_fields: bool) SELF !Error {
+        let tbl = val.as_table() ! throw .type("'" + path + "' should be a table")
         let result = SELF.new()
-        each value.object as item, key {
+        each tbl as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let number = key.to(TOML_KEY) ! throw .type("'" + item_path + "' should have an integer key")
-            result.set(number, value_to[TOML_VALUE](item, item_path) !>)
+            result.set(number, toml_value_to_type[TOML_VALUE](item, item_path, deny_unknown_fields) !>)
         }
         return result
     }
@@ -187,20 +333,48 @@ extend HashMap[TOML_KEY, TOML_VALUE] {
 
 extend FlatMap[TOML_FLAT_KEY, TOML_FLAT_VALUE] {
     #if TOML_FLAT_KEY.$is_type_of(String)
-    - fn to_toml_value(stack: Array[uint]) json.Value {
-        let result = Map[json.Value]{}
-        each this as item, key {
-            result.set(key, value_from(item, stack))
+    - static fn _toml_from_view(v: View, path: String, deny_unknown_fields: bool) SELF !Error {
+        if !v.is_table : throw .type("'" + path + "' should be a table")
+        let tbl = v.doc.tables[v.node().a.to(uint)]
+        let result = SELF.new()
+        each tbl.entries as entry {
+            let item_path = path.is_empty() ? entry.key : path + "." + entry.key
+            let item_view = View { doc: v.doc, index: entry.value_node }
+            result.set(entry.key, view_to[TOML_FLAT_VALUE](item_view, item_path, deny_unknown_fields) !>)
         }
-        return json.new_object(result)
+        return result
     }
 
-    - static fn from_toml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_object : throw .type("'" + path + "' should be a table")
+    - static fn _toml_from_value(val: Value, path: String, deny_unknown_fields: bool) SELF !Error {
+        let tbl = val.as_table() ! throw .type("'" + path + "' should be a table")
         let result = SELF.new()
-        each value.object as item, key {
+        each tbl as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
-            result.set(key, value_to[TOML_FLAT_VALUE](item, item_path) !>)
+            result.set(key, toml_value_to_type[TOML_FLAT_VALUE](item, item_path, deny_unknown_fields) !>)
+        }
+        return result
+    }
+    #elif TOML_FLAT_KEY.$is_integer && !TOML_FLAT_KEY.$is_enum
+    - static fn _toml_from_view(v: View, path: String, deny_unknown_fields: bool) SELF !Error {
+        if !v.is_table : throw .type("'" + path + "' should be a table")
+        let tbl = v.doc.tables[v.node().a.to(uint)]
+        let result = SELF.new()
+        each tbl.entries as entry {
+            let item_path = path.is_empty() ? entry.key : path + "." + entry.key
+            let number = entry.key.to(TOML_FLAT_KEY) ! throw .type("'" + item_path + "' should have an integer key")
+            let item_view = View { doc: v.doc, index: entry.value_node }
+            result.set(number, view_to[TOML_FLAT_VALUE](item_view, item_path, deny_unknown_fields) !>)
+        }
+        return result
+    }
+
+    - static fn _toml_from_value(val: Value, path: String, deny_unknown_fields: bool) SELF !Error {
+        let tbl = val.as_table() ! throw .type("'" + path + "' should be a table")
+        let result = SELF.new()
+        each tbl as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            let number = key.to(TOML_FLAT_KEY) ! throw .type("'" + item_path + "' should have an integer key")
+            result.set(number, toml_value_to_type[TOML_FLAT_VALUE](item, item_path, deny_unknown_fields) !>)
         }
         return result
     }
@@ -208,111 +382,47 @@ extend FlatMap[TOML_FLAT_KEY, TOML_FLAT_VALUE] {
 }
 
 extend HashSet[TOML_SET_ITEM] {
-    - fn to_toml_value(stack: Array[uint]) json.Value {
-        let result = Array[json.Value]{}
-        each this as item {
-            result.append(value_from(item, stack))
+    - static fn _toml_from_view(v: View, path: String, deny_unknown_fields: bool) SELF !Error {
+        if !v.is_array : throw .type("'" + path + "' should be an array")
+        let arr = v.doc.arrays[v.node().a.to(uint)]
+        let result = SELF.new()
+        each arr.items as item_id, index {
+            let item_view = View { doc: v.doc, index: item_id }
+            result.add(view_to[TOML_SET_ITEM](item_view, path + "[" + index + "]", deny_unknown_fields) !>)
         }
-        return json.new_array(result)
+        return result
     }
 
-    - static fn from_toml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_array : throw .type("'" + path + "' should be an array")
+    - static fn _toml_from_value(val: Value, path: String, deny_unknown_fields: bool) SELF !Error {
+        let arr = val.as_array() ! throw .type("'" + path + "' should be an array")
         let result = SELF.new()
-        each value.array as item, index {
-            result.add(value_to[TOML_SET_ITEM](item, path + "[" + index + "]") !>)
+        each arr as item, index {
+            result.add(toml_value_to_type[TOML_SET_ITEM](item, path + "[" + index + "]", deny_unknown_fields) !>)
         }
         return result
     }
 }
 
 extend Deque[TOML_DEQUE_ITEM] {
-    - fn to_toml_value(stack: Array[uint]) json.Value {
-        let result = Array[json.Value]{}
-        each this as item {
-            result.append(value_from(item, stack))
-        }
-        return json.new_array(result)
-    }
-
-    - static fn from_toml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_array : throw .type("'" + path + "' should be an array")
+    - static fn _toml_from_view(v: View, path: String, deny_unknown_fields: bool) SELF !Error {
+        if !v.is_array : throw .type("'" + path + "' should be an array")
+        let arr = v.doc.arrays[v.node().a.to(uint)]
         let result = SELF.new()
-        each value.array as item, index {
-            result.push_back(value_to[TOML_DEQUE_ITEM](item, path + "[" + index + "]") !>)
+        each arr.items as item_id, index {
+            let item_view = View { doc: v.doc, index: item_id }
+            result.push_back(view_to[TOML_DEQUE_ITEM](item_view, path + "[" + index + "]", deny_unknown_fields) !>)
         }
         return result
     }
-}
 
-// A TOML date or date and time: one with an offset is converted to UTC, one without is taken as
-// UTC, and a date alone is its midnight. Null for anything else, a time of day included.
-fn parse_datetime(text: String) ?time.DateTime {
-    if text.length < 10 || text[4] != '-' || text[7] != '-' : return null
-    let year = read_digits(text, 0, 4) ?! return null
-    let month = read_digits(text, 5, 2) ?! return null
-    let day = read_digits(text, 8, 2) ?! return null
-    if text.length == 10 : return time.DateTime.new(year.to(int), month, day) !? null
-    let separator = text[10]
-    if separator != 'T' && separator != 't' && separator != ' ' : return null
-    if text.length < 16 || text[13] != ':' : return null
-    let hour = read_digits(text, 11, 2) ?! return null
-    let minute = read_digits(text, 14, 2) ?! return null
-    let second: uint = 0
-    let microsecond: uint = 0
-    let i: uint = 16
-    // TOML 1.1 lets the seconds be left out
-    if i < text.length && text[i] == ':' {
-        second = read_digits(text, 17, 2) ?! return null
-        i = 19
-        if i < text.length && text[i] == '.' {
-            i++
-            let digits: uint = 0
-            while i < text.length && text[i] >= '0' && text[i] <= '9' {
-                // Microseconds keep six digits; more are cut off
-                if digits < 6 {
-                    microsecond = microsecond * 10 + (text[i] - '0').to(uint)
-                    digits++
-                }
-                i++
-            }
-            if digits == 0 : return null
-            while digits < 6 {
-                microsecond = microsecond * 10
-                digits++
-            }
+    - static fn _toml_from_value(val: Value, path: String, deny_unknown_fields: bool) SELF !Error {
+        let arr = val.as_array() ! throw .type("'" + path + "' should be an array")
+        let result = SELF.new()
+        each arr as item, index {
+            result.push_back(toml_value_to_type[TOML_DEQUE_ITEM](item, path + "[" + index + "]", deny_unknown_fields) !>)
         }
+        return result
     }
-    let offset: int = 0
-    if i < text.length && (text[i] == 'Z' || text[i] == 'z') {
-        i++
-    } else if i < text.length && (text[i] == '+' || text[i] == '-') {
-        if i + 6 != text.length || text[i + 3] != ':' : return null
-        let hours = read_digits(text, i + 1, 2) ?! return null
-        let minutes = read_digits(text, i + 4, 2) ?! return null
-        offset = (hours * 60 + minutes).to(int)
-        if text[i] == '-' : offset = 0 - offset
-        i += 6
-    }
-    if i != text.length : return null
-    let local = time.DateTime.new(year.to(int), month, day, hour, minute, second, microsecond) !? null
-    if !isset(local) : return null
-    if offset == 0 : return local
-    return local.add_minutes(0 - offset) !? null
-}
-
-// The number written with exactly `count` digits at `at`
-fn read_digits(text: String, at: uint, count: uint) ?uint {
-    if at + count > text.length : return null
-    let value: uint = 0
-    let i: uint = 0
-    while i < count {
-        let ch = text[at + i]
-        if ch < '0' || ch > '9' : return null
-        value = value * 10 + (ch - '0').to(uint)
-        i++
-    }
-    return value
 }
 
 fn expected_kind[T]() String {

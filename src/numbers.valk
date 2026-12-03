@@ -1,81 +1,244 @@
-use valk.json
+// Zero-allocation number, boolean, and date/time parsing directly from `Reader[S]` byte offsets.
 
-// Numbers, dates and times. TOML has date types of its own, and JSON has none, so a date comes
-// through as the text it was written as: `1979-05-27T07:32:00Z` stays exactly that.
+extend Reader[S] {
+    fn read_number_or_date(doc: Doc) u32 !Error {
+        let start = this.at
+        let end = start
+        while end < this.length {
+            let ch = this.byte_at(end)
+            if ch == ',' || ch == ']' || ch == '}' || ch == '#' || ch == '\n' || ch == '\r' : break
+            end++
+        }
+        // Strip arbitrary trailing horizontal whitespace (` ` and `\t`) in one pass
+        while end > start && (this.byte_at(end - 1) == ' ' || this.byte_at(end - 1) == '\t') {
+            end--
+        }
+        if end == start : this.fail("Expected a value")
 
-fn read_number_or_date(r: Reader) json.Value !Error {
-    // How far this value runs: to a comma, a bracket, a comment or the end of the line
-    let start = r.at
-    let end = start
-    let text = r.text
-    while end < text.length {
-        let ch = text[end]
-        if ch == ',' || ch == ']' || ch == '}' || ch == '#' || ch == '\n' || ch == '\r' : break
-        end++
+        let tok_end = this.find_token_end(start, end)
+        let len = tok_end - start
+        let bytes = this.view(start, len)
+
+        if looks_like_date_bytes(bytes) {
+            let parsed = parse_temporal_bytes(bytes, this.strict_v1_0)
+            if parsed.kind == TemporalKind.none {
+                this.check_token_utf8(start, len) !>
+                this.fail("'" + this.slice_string(start, len) + "' is not a valid date or time")
+            }
+            this.skip_line_bytes(len)
+            if this.validate_only : return NODE_DUMMY_ID
+            return this.add_temporal_to_doc(doc, parsed, start, len)
+        }
+
+        // Special IEEE-754 floats: inf, +inf, -inf, nan, +nan, -nan
+        if bytes.equals("inf") || bytes.equals("+inf") {
+            this.skip_line_bytes(len)
+            if this.validate_only : return NODE_DUMMY_ID
+            return doc.add_float(parse_float_str("inf") !? 0.0)
+        }
+        if bytes.equals("-inf") {
+            this.skip_line_bytes(len)
+            if this.validate_only : return NODE_DUMMY_ID
+            return doc.add_float(parse_float_str("-inf") !? 0.0)
+        }
+        if bytes.equals("nan") || bytes.equals("+nan") || bytes.equals("-nan") {
+            this.skip_line_bytes(len)
+            if this.validate_only : return NODE_DUMMY_ID
+            return doc.add_float(parse_float_str("nan") !? 0.0)
+        }
+
+        // Base-prefixed integers: 0x.., 0o.., 0b..
+        if len > 2 && bytes[0] == '0' {
+            let prefix = bytes[1]
+            let base: uint = prefix == 'x' ? 16 : (prefix == 'o' ? 8 : (prefix == 'b' ? 2 : 0))
+            if base > 0 {
+                let val = this.parse_base_bytes(start, len, base) !>
+                this.skip_line_bytes(len)
+                if this.validate_only : return NODE_DUMMY_ID
+                return doc.add_int(val)
+            }
+        }
+
+        // Decimal integer or float
+        let i: uint = 0
+        let negative = false
+        if bytes[0] == '+' || bytes[0] == '-' {
+            negative = bytes[0] == '-'
+            i++
+        }
+        let first = i
+        i = digit_run_bytes(bytes, i, 10)
+        if i == first {
+            this.check_token_utf8(start, len) !>
+            this.fail("'" + this.slice_string(start, len) + "' is not a number")
+        }
+        if bytes[first] == '0' && i > first + 1 {
+            this.fail("'" + this.slice_string(start, len) + "' has a leading zero")
+        }
+        let is_float = false
+        if i < len && bytes[i] == '.' {
+            let from = ++i
+            i = digit_run_bytes(bytes, i, 10)
+            if i == from {
+                this.check_token_utf8(start, len) !>
+                this.fail("'" + this.slice_string(start, len) + "' needs digits after the '.'")
+            }
+            is_float = true
+        }
+        if i < len && (bytes[i] == 'e' || bytes[i] == 'E') {
+            i++
+            if i < len && (bytes[i] == '+' || bytes[i] == '-') : i++
+            let from = i
+            i = digit_run_bytes(bytes, i, 10)
+            if i == from {
+                this.check_token_utf8(start, len) !>
+                this.fail("'" + this.slice_string(start, len) + "' needs digits in its exponent")
+            }
+            is_float = true
+        }
+        if i != len {
+            this.check_token_utf8(start, len) !>
+            this.fail("'" + this.slice_string(start, len) + "' is not a number")
+        }
+
+        if is_float {
+            let num = this.parse_float_bytes(bytes) ! this.fail("'" + this.slice_string(start, len) + "' is not a number")
+            this.skip_line_bytes(len)
+            if this.validate_only : return NODE_DUMMY_ID
+            return doc.add_float(num)
+        }
+
+        let whole = parse_decimal_int(bytes, first, negative) ?! this.fail("'" + this.slice_string(start, len) + "' does not fit in 64 bits")
+        this.skip_line_bytes(len)
+        if this.validate_only : return NODE_DUMMY_ID
+        return doc.add_int(whole)
     }
-    let raw = text.range(start, end - start)
-    // Spaces after the value belong to the line, not to the number — except inside a date and
-    // time written with a space between them
-    let word = trim_value(raw)
-    if word.length == 0 : r.fail("Expected a value")
 
-    r.skip(word.length)
-
-    if looks_like_date(word) {
-        if !is_date(word) : r.fail("'" + word + "' is not a valid date or time")
-        return json.new_string(word)
-    }
-    if word == "inf" || word == "+inf" : return json.new_float(parse_float("inf") !? 0)
-    if word == "-inf" : return json.new_float(parse_float("-inf") !? 0)
-    if word == "nan" || word == "+nan" || word == "-nan" : return json.new_float(parse_float("nan") !? 0)
-
-    if word.length > 2 && word[0] == '0' {
-        let prefix = word[1]
-        let base: uint = prefix == 'x' ? 16 : (prefix == 'o' ? 8 : (prefix == 'b' ? 2 : 0))
-        if base > 0 : return json.new_int(parse_base(r, word, base) !>)
+    fn add_slice_to_doc(doc: Doc, start: uint, len: uint) u32 {
+        #if S.$is_type_of(String)
+        if start <= u32.$max.to(uint) && len <= u32.$max.to(uint) {
+            return doc.add_slice_range(start.to(u32), len.to(u32))
+        }
+        #end
+        return doc.add_owned_string(this.slice_string(start, len))
     }
 
-    // Decimal: a sign, digits without a leading zero, then a fraction and an exponent
-    let i: uint = 0
-    if word[0] == '+' || word[0] == '-' : i++
-    let first = i
-    i = digit_run(word, i, 10)
-    if i == first : r.fail("'" + word + "' is not a number")
-    if word[first] == '0' && i > first + 1 : r.fail("'" + word + "' has a leading zero")
-    let is_float = false
-    if i < word.length && word[i] == '.' {
-        let from = ++i
-        i = digit_run(word, i, 10)
-        if i == from : r.fail("'" + word + "' needs digits after the '.'")
-        is_float = true
+    fn add_temporal_to_doc(doc: Doc, parsed: ParsedTemporal, start: uint, len: uint) u32 {
+        #if S.$is_type_of(String)
+        if start <= u32.$max.to(uint) && len <= u32.$max.to(uint) {
+            return doc.add_temporal_slice(parsed, start.to(u32), len.to(u32))
+        }
+        #end
+        return doc.add_temporal_owned(parsed, this.slice_string(start, len))
     }
-    if i < word.length && (word[i] == 'e' || word[i] == 'E') {
-        i++
-        if i < word.length && (word[i] == '+' || word[i] == '-') : i++
-        let from = i
-        i = digit_run(word, i, 10)
-        if i == from : r.fail("'" + word + "' needs digits in its exponent")
-        is_float = true
-    }
-    if i != word.length : r.fail("'" + word + "' is not a number")
 
-    let cleaned = word.replace("_", "")
-    if is_float {
-        let number = parse_float(cleaned) ! r.fail("'" + word + "' is not a number")
-        return json.new_float(number)
+    fn find_token_end(start: uint, end: uint) uint {
+        let ws = start
+        while ws < end {
+            let ch = this.byte_at(ws)
+            if ch == ' ' || ch == '\t' : break
+            ws++
+        }
+        if ws == end : return end
+        // Only a space (not tab) after YYYY-MM-DD followed by a time containing ':' is part of the value
+        if this.byte_at(ws) == ' ' && ws - start == 10 && this.byte_at(start + 4) == '-' && this.byte_at(start + 7) == '-' {
+            let t_start = ws + 1
+            if t_start < end && this.byte_at(t_start) >= '0' && this.byte_at(t_start) <= '9' {
+                let t_end = t_start
+                let has_colon = false
+                while t_end < end {
+                    let ch = this.byte_at(t_end)
+                    if ch == ' ' || ch == '\t' : break
+                    if ch == ':' : has_colon = true
+                    t_end++
+                }
+                if has_colon : return t_end
+            }
+        }
+        return ws
     }
-    let whole = cleaned.to_int() ! r.fail("'" + word + "' does not fit in 64 bits")
-    return json.new_int(whole)
+
+    fn check_token_utf8(start: uint, len: uint) !Error {
+        let i: uint = 0
+        while i < len {
+            let ch = this.byte_at(start + i)
+            if ch < 0x80 {
+                i++
+                continue
+            }
+            let sz = this.utf8_len_at(start + i)
+            if sz == 0 {
+                this.skip_line_bytes(i)
+                this.fail("The text is not valid UTF-8")
+            }
+            i += sz
+        }
+    }
+
+    // `0x..`, `0o..`, or `0b..`, unsigned 63-bit non-negative (must fit in signed 64-bit `int`)
+    fn parse_base_bytes(start: uint, len: uint, base: uint) int !Error {
+        let bytes = this.view(start, len)
+        if digit_run_bytes(bytes, 2, base) != len {
+            this.check_token_utf8(start, len) !>
+            this.fail("'" + this.slice_string(start, len) + "' is not a number in base " + base)
+        }
+        let value: int = 0
+        let i: uint = 2
+        while i < len {
+            let ch = bytes[i++]
+            if ch == '_' : continue
+            let digit = digit_value(ch).to(int)
+            if value > (int.$max - digit) / base.to(int) {
+                this.fail("'" + this.slice_string(start, len) + "' does not fit in 64 bits")
+            }
+            value = value * base.to(int) + digit
+        }
+        return value
+    }
+
+    fn parse_float_bytes(bytes: local &[u8]) float !SyntaxError {
+        let has_underscore = false
+        let i: uint = 0
+        while i < bytes.length {
+            if bytes[i] == '_' {
+                has_underscore = true
+                break
+            }
+            i++
+        }
+        if !has_underscore : return bytes.to_float() !>
+        if bytes.length <= 128 {
+            let tmp = [u8]{ 0 x 128 }
+            let out_len: uint = 0
+            let j: uint = 0
+            while j < bytes.length {
+                let ch = bytes[j++]
+                if ch != '_' : tmp[out_len++] = ch
+            }
+            return tmp.view(0, out_len).to_float() !>
+        }
+        let buf = this.scratch()
+        let j: uint = 0
+        while j < bytes.length {
+            let ch = bytes[j++]
+            if ch != '_' : buf.write_byte(ch)
+        }
+        return buf.view(0, buf.length).to_float() !>
+    }
 }
 
-// Where the digits from `at` end; a `_` must sit between two digits. Returns `at` when there are
-// none, and the position of a misplaced `_` so the caller finds text it did not expect.
-fn digit_run(word: String, at: uint, base: uint) uint {
+fn looks_like_date_bytes(bytes: local &[u8]) bool $inline {
+    if bytes.length >= 10 && bytes[4] == '-' && bytes[7] == '-' : return true
+    return bytes.length >= 5 && bytes[2] == ':'
+}
+
+// Where the digits from `at` end; `_` must sit between two valid digits.
+fn digit_run_bytes(bytes: local &[u8], at: uint, base: uint) uint {
     let i = at
-    while i < word.length {
-        let ch = word[i]
+    while i < bytes.length {
+        let ch = bytes[i]
         if ch == '_' {
-            if i == at || i + 1 >= word.length || digit_value(word[i + 1]) >= base : return i
+            if i == at || i + 1 >= bytes.length || digit_value(bytes[i + 1]) >= base : return i
             i++
             continue
         }
@@ -85,96 +248,31 @@ fn digit_run(word: String, at: uint, base: uint) uint {
     return i
 }
 
-// A date and time may carry a space in the middle: `1979-05-27 07:32:00`
-fn trim_value(raw: String) String {
-    let text = raw.rtrim(" ").rtrim("\t")
-    let space = text.index_of_byte(' ') !? 0
-    if space == 0 : return text
-    // A space is part of the value only between a date and a time
-    let before = text.range(0, space)
-    let after = text.range(space + 1, text.length - space - 1).rtrim(" ")
-    if looks_like_date(before) && after.length > 0 && after[0] >= '0' && after[0] <= '9' && after.contains(":") {
-        return before + " " + after
-    }
-    return before
-}
-
-// `1979-05-27`, `07:32:00`, `1979-05-27T07:32:00Z`, and the same with a space or an offset
-fn looks_like_date(word: String) bool {
-    if word.length >= 10 && word[4] == '-' && word[7] == '-' : return true
-    return word.length >= 5 && word[2] == ':'
-}
-
-// `0x..`, `0o..` or `0b..`, with no sign and a lowercase prefix
-fn parse_base(r: Reader, word: String, base: uint) int !Error {
-    if digit_run(word, 2, base) != word.length : r.fail("'" + word + "' is not a number in base " + base)
-    let value: int = 0
-    let i: uint = 2
-    while i < word.length {
-        let ch = word[i++]
+fn parse_decimal_int(bytes: local &[u8], start: uint, negative: bool) ?int {
+    let max_mag: u64 = negative ? (1.to(u64) << 63) : int.$max.to(u64)
+    let mag: u64 = 0
+    let i = start
+    while i < bytes.length {
+        let ch = bytes[i++]
         if ch == '_' : continue
-        let digit = digit_value(ch).to(int)
-        if value > (int.$max - digit) / base.to(int) : r.fail("'" + word + "' does not fit in 64 bits")
-        value = value * base.to(int) + digit
+        let d = (ch - '0').to(u64)
+        if mag > (max_mag - d) / 10 : return null
+        mag = mag * 10 + d
     }
-    return value
+    if negative {
+        if mag == (1.to(u64) << 63) : return int.$min
+        return 0 - mag.to(int)
+    }
+    return mag.to(int)
 }
 
-fn digit_value(ch: u8) uint {
+fn parse_float_str(text: String) float !SyntaxError {
+    return text.to_float() !>
+}
+
+fn digit_value(ch: u8) uint $inline {
     if ch >= '0' && ch <= '9' : return (ch - '0').to(uint)
     if ch >= 'a' && ch <= 'f' : return (ch - 'a' + 10).to(uint)
     if ch >= 'A' && ch <= 'F' : return (ch - 'A' + 10).to(uint)
     return 99
-}
-
-fn parse_float(text: String) float !SyntaxError {
-    return text.to_float() !>
-}
-
-// A date, a time of day, or both, with the ranges each part has
-fn is_date(word: String) bool {
-    let i: uint = 0
-    if word.length >= 10 && word[4] == '-' {
-        let year = read_digits(word, 0, 4) ?! return false
-        let month = read_digits(word, 5, 2) ?! return false
-        let day = read_digits(word, 8, 2) ?! return false
-        if word[7] != '-' || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) : return false
-        if word.length == 10 : return true
-        let separator = word[10]
-        if separator != 'T' && separator != 't' && separator != ' ' : return false
-        i = 11
-    }
-    // A time of day; TOML 1.1 lets the seconds be left out
-    let hour = read_digits(word, i, 2) ?! return false
-    let minute = read_digits(word, i + 3, 2) ?! return false
-    if word[i + 2] != ':' || hour > 23 || minute > 59 : return false
-    i += 5
-    if i < word.length && word[i] == ':' {
-        let second = read_digits(word, i + 1, 2) ?! return false
-        if second > 60 : return false
-        i += 3
-        if i < word.length && word[i] == '.' {
-            let from = ++i
-            while i < word.length && word[i] >= '0' && word[i] <= '9' : i++
-            if i == from : return false
-        }
-    }
-    if i == word.length : return true
-    // Only a date and time has an offset
-    if word.length < 11 || word[4] != '-' : return false
-    if (word[i] == 'Z' || word[i] == 'z') : return i + 1 == word.length
-    if word[i] != '+' && word[i] != '-' : return false
-    if i + 6 != word.length || word[i + 3] != ':' : return false
-    let hours = read_digits(word, i + 1, 2) ?! return false
-    let minutes = read_digits(word, i + 4, 2) ?! return false
-    return hours <= 23 && minutes <= 59
-}
-
-fn days_in_month(year: uint, month: uint) uint {
-    if month == 2 {
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-        return leap ? 29 : 28
-    }
-    if month == 4 || month == 6 || month == 9 || month == 11 : return 30
-    return 31
 }

@@ -1,29 +1,58 @@
-// The cursor over the text: bytes, lines and columns, and the small reads every part needs.
-class Reader {
-    text: String
+// The cursor over the input (`String` or `local &[u8]`): bytes, lines, columns, inline UTF-8
+// validation, DoS limits, and reusable scratch buffer for escaped strings.
+
+/// Default maximum nesting depth for arrays, inline tables, dotted keys, and table headers.
++ value DEFAULT_MAX_DEPTH (256)
+/// Hard upper bound on `max_depth` to prevent coroutine stack overflow.
++ value MAX_DEPTH_CEILING (512)
+/// Default maximum input size in bytes (64 MiB). Pass `0` to disable.
++ value DEFAULT_MAX_BYTES (64 * 1024 * 1024)
+/// Default maximum total entries (keys, tables, and array items). Pass `0` to disable.
++ value DEFAULT_MAX_ENTRIES (1_000_000)
+
+fn clamp_depth(max_depth: uint) uint {
+    if max_depth > MAX_DEPTH_CEILING : return MAX_DEPTH_CEILING
+    return max_depth
+}
+
+local struct Reader[S] {
+    source: S
+    length: uint
     at: uint (0)
     line: uint (1)
     column: uint (1)
-    // What made each table, by its address
-    kinds: HashMap[uint, Kind] (.{})
-    // How many arrays and inline tables the reader is inside
+    max_depth: uint (DEFAULT_MAX_DEPTH)
+    max_entries: uint (DEFAULT_MAX_ENTRIES)
+    entries: uint (0)
+    // Current structural nesting depth (table depth + inline array/table depth)
     depth: uint (0)
+    strict_v1_0: bool (false)
+    validate_only: bool (false)
+    // Reused buffer for strings with escapes
+    str_buf: ?ByteBuffer (null)
 
-    fn done() bool {
-        return this.at >= this.text.length
+    fn done() bool $inline {
+        return this.at >= this.length
     }
-    fn peek() u8 {
-        if this.done() : return 0
-        return this.text[this.at]
+
+    fn byte_at(index: uint) u8 $inline {
+        if index >= this.length : return 0
+        return this.source[index]
     }
-    fn peek_at(ahead: uint) u8 {
-        let index = this.at + ahead
-        if index >= this.text.length : return 0
-        return this.text[index]
+
+    fn peek() u8 $inline {
+        if this.at >= this.length : return 0
+        return this.source[this.at]
     }
-    fn next() u8 {
-        if this.done() : return 0
-        let ch = this.text[this.at++]
+
+    fn peek_at(ahead: uint) u8 $inline {
+        if this.at >= this.length || ahead >= this.length - this.at : return 0
+        return this.source[this.at + ahead]
+    }
+
+    fn next() u8 $inline {
+        if this.at >= this.length : return 0
+        let ch = this.source[this.at++]
         if ch == '\n' {
             this.line++
             this.column = 1
@@ -32,39 +61,148 @@ class Reader {
         }
         return ch
     }
+
     fn skip(amount: uint) {
         let i: uint = 0
         while i++ < amount : this.next()
     }
+
+    // Fast skip for known-non-newline ASCII runs
+    fn skip_line_bytes(amount: uint) $inline {
+        this.at += amount
+        this.column += amount
+    }
+
     fn starts_with(part: String) bool {
-        if this.at + part.length > this.text.length : return false
+        if this.at >= this.length || part.bytes > this.length - this.at : return false
         let i: uint = 0
-        while i < part.length {
-            if this.text[this.at + i] != part[i] : return false
+        while i < part.bytes {
+            if this.source[this.at + i] != part[i] : return false
             i++
         }
         return true
     }
 
-    // Spaces and tabs, but not the end of a line: TOML cares where a line ends
-    fn skip_spaces() {
-        while !this.done() {
-            let ch = this.peek()
-            if ch == ' ' || ch == '\t' : this.next()
-            else : break
+    fn view(offset: uint, len: uint) local &[u8] $inline {
+        return this.source.view(offset, len)
+    }
+
+    fn slice_string(offset: uint, len: uint) String $inline {
+        #if S.$is_type_of(String)
+        return this.source.range(offset, len)
+        #else
+        return this.source.view(offset, len).to_string()
+        #end
+    }
+
+    fn scratch() ByteBuffer {
+        let buf = this.str_buf ?? ByteBuffer.new(64)
+        this.str_buf = buf
+        buf.clear()
+        return buf
+    }
+
+    fn add_entry() !Error {
+        if this.max_entries > 0 && this.entries >= this.max_entries {
+            this.fail("TOML input exceeds the maximum number of entries (" + this.max_entries + ")")
+        }
+        this.entries++
+    }
+
+    fn check_depth(needed: uint) !Error {
+        if needed > this.max_depth {
+            this.fail("TOML nesting exceeds the maximum depth of " + this.max_depth)
         }
     }
+
+    // Validates a UTF-8 sequence starting at `index` (where byte >= 0x80) and returns its byte length (2..4),
+    // or 0 if invalid.
+    fn utf8_len_at(index: uint) uint {
+        if index >= this.length : return 0
+        let ch = this.source[index]
+        if ch < 0x80 : return 1
+        let size: uint = 0
+        let low: u8 = 0x80
+        let high: u8 = 0xbf
+        if ch >= 0xc2 && ch <= 0xdf {
+            size = 2
+        } else if ch >= 0xe0 && ch <= 0xef {
+            size = 3
+            if ch == 0xe0 : low = 0xa0
+            if ch == 0xed : high = 0x9f
+        } else if ch >= 0xf0 && ch <= 0xf4 {
+            size = 4
+            if ch == 0xf0 : low = 0x90
+            if ch == 0xf4 : high = 0x8f
+        } else {
+            return 0
+        }
+        if index + size > this.length : return 0
+        let second = this.source[index + 1]
+        if second < low || second > high : return 0
+        let k: uint = 2
+        while k < size {
+            let next_b = this.source[index + k]
+            if next_b < 0x80 || next_b > 0xbf : return 0
+            k++
+        }
+        return size
+    }
+
+    // Validates and advances past a multi-byte UTF-8 character starting at `this.at` (non-ASCII).
+    fn consume_utf8() uint !Error {
+        let size = this.utf8_len_at(this.at)
+        if size == 0 : this.fail("The text is not valid UTF-8")
+        this.at += size
+        this.column += size
+        return size
+    }
+
+    // Formats the byte or valid UTF-8 character at `index` safely as valid UTF-8 for error messages.
+    fn describe_at(index: uint) String {
+        if index >= this.length : return "end of input"
+        let ch = this.source[index]
+        if ch >= 0x20 && ch <= 0x7e : return "'" + ch.to_ascii_string() + "'"
+        if ch >= 0x80 {
+            let size = this.utf8_len_at(index)
+            if size > 0 : return "'" + this.slice_string(index, size) + "'"
+        }
+        return format_byte_hex(ch)
+    }
+
+    // Spaces and tabs, but not the end of a line: TOML cares where a line ends
+    fn skip_spaces() {
+        while this.at < this.length {
+            let ch = this.source[this.at]
+            if ch == ' ' || ch == '\t' {
+                this.at++
+                this.column++
+            } else {
+                break
+            }
+        }
+    }
+
     // Everything that may sit between two values: spaces, comments and line ends
     fn skip_space_and_lines() !Error {
-        while !this.done() {
-            let ch = this.peek()
-            if ch == ' ' || ch == '\t' || ch == '\n' {
-                this.next()
+        while this.at < this.length {
+            let ch = this.source[this.at]
+            if ch == ' ' || ch == '\t' {
+                this.at++
+                this.column++
+                continue
+            }
+            if ch == '\n' {
+                this.at++
+                this.line++
+                this.column = 1
                 continue
             }
             if ch == '\r' {
                 if this.peek_at(1) != '\n' : this.fail("A carriage return must be followed by a line feed")
-                this.next()
+                this.at += 2
+                this.line++
+                this.column = 1
                 continue
             }
             if ch == '#' {
@@ -74,15 +212,27 @@ class Reader {
             break
         }
     }
-    // A comment up to the end of its line, which may not hold control characters
+
+    // A comment up to the end of its line: must be valid UTF-8 and hold no control characters
     fn skip_comment() !Error {
-        while !this.done() {
-            let ch = this.peek()
+        // Consume '#'
+        if this.peek() == '#' {
+            this.at++
+            this.column++
+        }
+        while this.at < this.length {
+            let ch = this.source[this.at]
             if ch == '\n' || (ch == '\r' && this.peek_at(1) == '\n') : break
+            if ch >= 0x80 {
+                this.consume_utf8() !>
+                continue
+            }
             if is_control(ch) : this.fail("A comment may not hold control characters")
-            this.next()
+            this.at++
+            this.column++
         }
     }
+
     // The rest of a line after a value: spaces, a comment, then the line must end
     fn end_of_line() !Error {
         this.skip_spaces()
@@ -90,25 +240,48 @@ class Reader {
         if this.done() : return
         let ch = this.peek()
         if ch == '\n' {
-            this.next()
+            this.at++
+            this.line++
+            this.column = 1
             return
         }
         if ch == '\r' && this.peek_at(1) == '\n' {
-            this.skip(2)
+            this.at += 2
+            this.line++
+            this.column = 1
             return
         }
-        this.fail("Expected the end of the line, found '" + ch.to_ascii_string() + "'")
+        if ch >= 0x80 && this.utf8_len_at(this.at) == 0 {
+            this.fail("The text is not valid UTF-8")
+        }
+        this.fail("Expected the end of the line, found " + this.describe_at(this.at))
     }
 
     fn fail(message: String) !Error $throw {
         throw .syntax(message, this.line, this.column)
     }
+
     fn fail_duplicate(message: String) !Error $throw {
         throw .duplicate(message, this.line, this.column)
     }
 }
 
 // Control characters other than tab, which TOML does not allow in strings or comments
-fn is_control(ch: u8) bool {
+fn is_control(ch: u8) bool $inline {
     return (ch < 0x20 && ch != '\t') || ch == 0x7f
+}
+
+fn format_byte_hex(ch: u8) String {
+    let buf = ByteBuffer.new(6)
+    buf.write("0x")
+    buf.write_byte(hex_digit(ch >> 4))
+    buf.write_byte(hex_digit(ch & 0x0f))
+    return buf.into_string()
+}
+
+fn is_bare_key_byte(ch: u8) bool $inline {
+    if ch >= 'a' && ch <= 'z' : return true
+    if ch >= 'A' && ch <= 'Z' : return true
+    if ch >= '0' && ch <= '9' : return true
+    return ch == '_' || ch == '-'
 }

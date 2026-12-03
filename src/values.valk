@@ -1,171 +1,473 @@
-use valk.json
+// Reading values into the flat-arena `Doc`: strings (basic, literal, multiline), booleans,
+// numbers, dates/times, arrays, and inline tables.
 
-// Reading one value: a string, a number, a bool, a date, an array or an inline table.
-
-value MAX_DEPTH (256)
-
-fn read_value(r: Reader) json.Value !Error {
-    let ch = r.peek()
-    if ch == '"' || ch == '\'' : return json.new_string(read_string(r) !>)
-    if ch == '[' || ch == '{' {
-        // Deep nesting would run out of stack
-        if r.depth++ >= MAX_DEPTH : r.fail("Arrays and inline tables are nested more than " + MAX_DEPTH + " deep")
-        let value = ch == '[' ? read_array(r) !> : read_inline_table(r) !>
-        r.depth--
-        return value
-    }
-    if ch == 't' || ch == 'f' : return read_bool(r) !>
-    return read_number_or_date(r) !>
-}
-
-fn read_bool(r: Reader) json.Value !Error {
-    if r.starts_with("true") {
-        r.skip(4)
-        return json.new_bool(true)
-    }
-    if r.starts_with("false") {
-        r.skip(5)
-        return json.new_bool(false)
-    }
-    r.fail("Expected a value")
-}
-
-// `"..."`, `"""..."""`, `'...'` and `'''...'''`
-fn read_string(r: Reader) String !Error {
-    if r.starts_with("\"\"\"") : return read_multiline_basic(r) !>
-    if r.starts_with("'''") : return read_multiline_literal(r) !>
-    if r.peek() == '"' : return read_basic(r) !>
-    return read_literal(r) !>
-}
-
-fn read_basic(r: Reader) String !Error {
-    r.next() // the opening quote
-    let out = ByteBuffer.new(32)
-    while true {
-        if r.done() : r.fail("A string was not closed")
-        let ch = r.next()
-        if ch == '"' : return out.to_string()
-        if ch == '\n' : r.fail("A string was not closed before the end of the line")
-        if ch == '\\' {
-            read_escape(r, out) !>
-            continue
+extend Reader[S] {
+    fn read_value(doc: Doc) u32 !Error {
+        let ch = this.peek()
+        if ch == '"' || ch == '\'' : return this.read_string_node(doc) !>
+        if ch == '[' || ch == '{' {
+            this.depth++
+            this.check_depth(this.depth) ! {
+                this.depth--
+                throw E
+            }
+            let node = ch == '[' ? this.read_array(doc) ! {
+                this.depth--
+                throw E
+            } : this.read_inline_table(doc) ! {
+                this.depth--
+                throw E
+            }
+            this.depth--
+            return node
         }
-        if is_control(ch) : r.fail("A string may not hold control characters; escape them")
-        out.write_byte(ch)
+        if ch == 't' || ch == 'f' : return this.read_bool(doc) !>
+        return this.read_number_or_date(doc) !>
     }
-}
 
-fn read_literal(r: Reader) String !Error {
-    r.next() // the opening quote
-    let out = ByteBuffer.new(32)
-    while true {
-        if r.done() : r.fail("A string was not closed")
-        let ch = r.next()
-        if ch == '\'' : return out.to_string()
-        if ch == '\n' : r.fail("A string was not closed before the end of the line")
-        if is_control(ch) : r.fail("A string may not hold control characters")
-        out.write_byte(ch)
-    }
-}
-
-fn read_multiline_basic(r: Reader) String !Error {
-    r.skip(3)
-    // A line end right after the opening quotes is not part of the string
-    if r.peek() == '\n' : r.next()
-    else if r.peek() == '\r' && r.peek_at(1) == '\n' : r.skip(2)
-
-    let out = ByteBuffer.new(64)
-    while true {
-        if r.done() : r.fail("A multi-line string was not closed")
-        if r.peek() == '"' {
-            let ended = end_multiline(r, out, '"') !>
-            if ended : return out.to_string()
+    fn read_bool(doc: Doc) u32 !Error {
+        if this.starts_with("true") {
+            let after = this.peek_at(4)
+            if is_value_delim(after) {
+                this.skip_line_bytes(4)
+                if this.validate_only : return NODE_DUMMY_ID
+                return doc.add_bool(true)
+            }
         }
-        let ch = r.next()
-        if ch == '\\' {
-            // A backslash at the end of a line eats the line break and the white space after it
-            let i: uint = 0
-            while r.peek_at(i) == ' ' || r.peek_at(i) == '\t' : i++
-            let after = r.peek_at(i)
-            if after == '\n' || (after == '\r' && r.peek_at(i + 1) == '\n') {
-                while true {
-                    let c = r.peek()
-                    if c == ' ' || c == '\t' || c == '\n' : r.next()
-                    else if c == '\r' && r.peek_at(1) == '\n' : r.skip(2)
-                    else : break
-                }
+        if this.starts_with("false") {
+            let after = this.peek_at(5)
+            if is_value_delim(after) {
+                this.skip_line_bytes(5)
+                if this.validate_only : return NODE_DUMMY_ID
+                return doc.add_bool(false)
+            }
+        }
+        this.fail("Expected a value")
+    }
+
+    // Reads a string value into `Doc` (zero-copy slice when unescaped on `String` input).
+    fn read_string_node(doc: Doc) u32 !Error {
+        if this.starts_with("\"\"\"") {
+            let text = this.read_multiline_basic() !>
+            if this.validate_only : return NODE_DUMMY_ID
+            return doc.add_owned_string(text)
+        }
+        if this.starts_with("'''") {
+            let text = this.read_multiline_literal() !>
+            if this.validate_only : return NODE_DUMMY_ID
+            return doc.add_owned_string(text)
+        }
+        if this.peek() == '"' {
+            return this.read_basic_node(doc) !>
+        }
+        return this.read_literal_node(doc) !>
+    }
+
+    // Reads a string directly as `String` (used for quoted keys and `Scanner`).
+    fn read_string() String !Error {
+        if this.starts_with("\"\"\"") : return this.read_multiline_basic() !>
+        if this.starts_with("'''") : return this.read_multiline_literal() !>
+        if this.peek() == '"' : return this.read_basic() !>
+        return this.read_literal() !>
+    }
+
+    fn read_basic_node(doc: Doc) u32 !Error {
+        this.skip_line_bytes(1) // opening `"`
+        let start = this.at
+        while true {
+            if this.done() : this.fail("A string was not closed")
+            let ch = this.byte_at(this.at)
+            if ch == '"' {
+                let len = this.at - start
+                this.skip_line_bytes(1)
+                if this.validate_only : return NODE_DUMMY_ID
+                return this.add_slice_to_doc(doc, start, len)
+            }
+            if ch == '\n' : this.fail("A string was not closed before the end of the line")
+            if ch == '\\' {
+                let out = this.scratch()
+                if this.at > start : out.write(this.view(start, this.at - start))
+                this.skip_line_bytes(1) // `\`
+                this.read_escape(out) !>
+                let text = this.read_basic_rest(out) !>
+                if this.validate_only : return NODE_DUMMY_ID
+                return doc.add_owned_string(text)
+            }
+            if ch >= 0x80 {
+                this.consume_utf8() !>
                 continue
             }
-            read_escape(r, out) !>
-            continue
+            if is_control(ch) : this.fail("A string may not hold control characters; escape them")
+            this.skip_line_bytes(1)
         }
-        check_multiline_byte(r, ch) !>
-        out.write_byte(ch)
+    }
+
+    fn read_basic() String !Error {
+        this.skip_line_bytes(1) // opening `"`
+        let start = this.at
+        while true {
+            if this.done() : this.fail("A string was not closed")
+            let ch = this.byte_at(this.at)
+            if ch == '"' {
+                let len = this.at - start
+                this.skip_line_bytes(1)
+                return this.slice_string(start, len)
+            }
+            if ch == '\n' : this.fail("A string was not closed before the end of the line")
+            if ch == '\\' {
+                let out = this.scratch()
+                if this.at > start : out.write(this.view(start, this.at - start))
+                this.skip_line_bytes(1) // `\`
+                this.read_escape(out) !>
+                return this.read_basic_rest(out) !>
+            }
+            if ch >= 0x80 {
+                this.consume_utf8() !>
+                continue
+            }
+            if is_control(ch) : this.fail("A string may not hold control characters; escape them")
+            this.skip_line_bytes(1)
+        }
+    }
+
+    fn read_basic_rest(out: ByteBuffer) String !Error {
+        while true {
+            if this.done() : this.fail("A string was not closed")
+            let ch = this.byte_at(this.at)
+            if ch == '"' {
+                this.skip_line_bytes(1)
+                return this.validate_only ? "" : out.to_string()
+            }
+            if ch == '\n' : this.fail("A string was not closed before the end of the line")
+            if ch == '\\' {
+                this.skip_line_bytes(1)
+                this.read_escape(out) !>
+                continue
+            }
+            if ch >= 0x80 {
+                let s = this.at
+                let sz = this.consume_utf8() !>
+                if !this.validate_only : out.write(this.view(s, sz))
+                continue
+            }
+            if is_control(ch) : this.fail("A string may not hold control characters; escape them")
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte(ch)
+        }
+    }
+
+    fn read_literal_node(doc: Doc) u32 !Error {
+        this.skip_line_bytes(1) // opening `'`
+        let start = this.at
+        while true {
+            if this.done() : this.fail("A string was not closed")
+            let ch = this.byte_at(this.at)
+            if ch == '\'' {
+                let len = this.at - start
+                this.skip_line_bytes(1)
+                if this.validate_only : return NODE_DUMMY_ID
+                return this.add_slice_to_doc(doc, start, len)
+            }
+            if ch == '\n' : this.fail("A string was not closed before the end of the line")
+            if ch >= 0x80 {
+                this.consume_utf8() !>
+                continue
+            }
+            if is_control(ch) : this.fail("A string may not hold control characters")
+            this.skip_line_bytes(1)
+        }
+    }
+
+    fn read_literal() String !Error {
+        this.skip_line_bytes(1) // opening `'`
+        let start = this.at
+        while true {
+            if this.done() : this.fail("A string was not closed")
+            let ch = this.byte_at(this.at)
+            if ch == '\'' {
+                let len = this.at - start
+                this.skip_line_bytes(1)
+                return this.slice_string(start, len)
+            }
+            if ch == '\n' : this.fail("A string was not closed before the end of the line")
+            if ch >= 0x80 {
+                this.consume_utf8() !>
+                continue
+            }
+            if is_control(ch) : this.fail("A string may not hold control characters")
+            this.skip_line_bytes(1)
+        }
+    }
+
+    fn read_multiline_basic() String !Error {
+        this.skip_line_bytes(3)
+        if this.peek() == '\n' : this.next()
+        else if this.peek() == '\r' && this.peek_at(1) == '\n' : this.skip(2)
+
+        let out = this.scratch()
+        while true {
+            if this.done() : this.fail("A multi-line string was not closed")
+            let ch = this.byte_at(this.at)
+            if ch == '"' {
+                let ended = this.end_multiline(out, '"') !>
+                if ended : return this.validate_only ? "" : out.to_string()
+            }
+            if ch >= 0x80 {
+                let s = this.at
+                let sz = this.consume_utf8() !>
+                if !this.validate_only : out.write(this.view(s, sz))
+                continue
+            }
+            let consumed = this.next()
+            if consumed == '\\' {
+                if this.done() : this.fail("A multi-line string was not closed")
+                let i: uint = 0
+                while this.peek_at(i) == ' ' || this.peek_at(i) == '\t' : i++
+                let after = this.peek_at(i)
+                if after == '\n' || (after == '\r' && this.peek_at(i + 1) == '\n') {
+                    while true {
+                        let c = this.peek()
+                        if c == ' ' || c == '\t' || c == '\n' : this.next()
+                        else if c == '\r' && this.peek_at(1) == '\n' : this.skip(2)
+                        else : break
+                    }
+                    continue
+                }
+                this.read_escape(out) !>
+                continue
+            }
+            this.check_multiline_byte(consumed) !>
+            if !this.validate_only : out.write_byte(consumed)
+        }
+    }
+
+    fn read_multiline_literal() String !Error {
+        this.skip_line_bytes(3)
+        if this.peek() == '\n' : this.next()
+        else if this.peek() == '\r' && this.peek_at(1) == '\n' : this.skip(2)
+
+        let out = this.scratch()
+        while true {
+            if this.done() : this.fail("A multi-line string was not closed")
+            let ch = this.byte_at(this.at)
+            if ch == '\'' {
+                let ended = this.end_multiline(out, '\'') !>
+                if ended : return this.validate_only ? "" : out.to_string()
+            }
+            if ch >= 0x80 {
+                let s = this.at
+                let sz = this.consume_utf8() !>
+                if !this.validate_only : out.write(this.view(s, sz))
+                continue
+            }
+            let consumed = this.next()
+            this.check_multiline_byte(consumed) !>
+            if !this.validate_only : out.write_byte(consumed)
+        }
+    }
+
+    // At a quote in a multi-line string: three or more end it, and up to two before those three
+    // belong to the string.
+    fn end_multiline(out: ByteBuffer, quote: u8) bool !Error {
+        let count: uint = 0
+        while this.peek_at(count) == quote : count++
+        if count < 3 : return false
+        if count > 5 : this.fail("Too many quotes at the end of a multi-line string")
+        while count-- > 3 {
+            let q = this.next()
+            if !this.validate_only : out.write_byte(q)
+        }
+        this.skip_line_bytes(3)
+        return true
+    }
+
+    fn check_multiline_byte(ch: u8) !Error {
+        if ch == '\n' : return
+        if ch == '\r' && this.peek() == '\n' : return
+        if is_control(ch) : this.fail("A string may not hold control characters; escape them")
+    }
+
+    fn read_escape(out: ByteBuffer) !Error {
+        if this.done() : this.fail("A string was not closed")
+        let esc_at = this.at
+        let ch = this.byte_at(esc_at)
+        if ch == 'n' {
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte('\n')
+        } else if ch == 't' {
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte('\t')
+        } else if ch == 'r' {
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte('\r')
+        } else if ch == '"' {
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte('"')
+        } else if ch == '\\' {
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte('\\')
+        } else if ch == 'b' {
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte(8)
+        } else if ch == 'f' {
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte(12)
+        } else if ch == 'e' {
+            if this.strict_v1_0 : this.fail("'\\e' escape is not allowed in TOML 1.0")
+            this.skip_line_bytes(1)
+            if !this.validate_only : out.write_byte(27)
+        } else if ch == 'u' || ch == 'U' || ch == 'x' {
+            if ch == 'x' && this.strict_v1_0 : this.fail("'\\x' escape is not allowed in TOML 1.0")
+            this.skip_line_bytes(1)
+            let digits: uint = ch == 'U' ? 8 : (ch == 'u' ? 4 : 2)
+            let value: uint = 0
+            let i: uint = 0
+            while i++ < digits {
+                if this.done() : this.fail("A \\" + ch.to_ascii_string() + " escape needs " + digits + " hex digits")
+                let d = digit_value(this.peek())
+                if d >= 16 : this.fail("A \\" + ch.to_ascii_string() + " escape needs " + digits + " hex digits")
+                this.skip_line_bytes(1)
+                value = (value << 4) | d
+            }
+            if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+                this.fail("A \\" + ch.to_ascii_string() + " escape must be a Unicode scalar value")
+            }
+            if !this.validate_only : write_utf8(out, value)
+        } else {
+            if ch >= 0x80 && this.utf8_len_at(esc_at) == 0 {
+                this.fail("The text is not valid UTF-8")
+            }
+            this.fail("Unknown escape sequence '\\' followed by " + this.describe_at(esc_at))
+        }
+    }
+
+    // `[1, 2, 3]`, over as many lines as it likes
+    fn read_array(doc: Doc) u32 !Error {
+        this.skip_line_bytes(1) // `[`
+        let arr_node: u32 = this.validate_only ? NODE_DUMMY_ID : doc.new_array_node(false)
+        let arr_id: u32 = this.validate_only ? 0 : doc.nodes[arr_node.to(uint)].a
+        while true {
+            this.skip_space_and_lines() !>
+            if this.done() : this.fail("An array was not closed")
+            if this.peek() == ']' {
+                this.skip_line_bytes(1)
+                return arr_node
+            }
+            this.add_entry() !>
+            let item_node = this.read_value(doc) !>
+            if !this.validate_only : doc.array_push(arr_id, item_node)
+            this.skip_space_and_lines() !>
+            if this.peek() == ',' {
+                this.skip_line_bytes(1)
+                continue
+            }
+            if this.peek() == ']' {
+                this.skip_line_bytes(1)
+                return arr_node
+            }
+            this.fail("Expected ',' or ']' in an array")
+        }
+    }
+
+    // `{ a = 1, b = "two" }`; TOML 1.1 allows multi-line & trailing commas, TOML 1.0 forbids both.
+    fn read_inline_table(doc: Doc) u32 !Error {
+        this.skip_line_bytes(1) // `{`
+        let tbl_node = doc.new_table_node(Kind.closed)
+        let tbl_id = doc.nodes[tbl_node.to(uint)].a
+        let saw_entry = false
+        while true {
+            if this.strict_v1_0 : this.skip_spaces()
+            else : this.skip_space_and_lines() !>
+            if this.done() : this.fail("An inline table was not closed")
+            if this.peek() == '}' {
+                if this.strict_v1_0 && saw_entry : this.fail("Trailing commas in inline tables are not allowed in TOML 1.0")
+                this.skip_line_bytes(1)
+                return tbl_node
+            }
+            let path = this.read_key_path() !>
+            this.skip_spaces()
+            if this.next() != '=' : this.fail("Expected '=' after a key")
+            this.skip_spaces()
+            let dotted_extra = path.length > 1 ? path.length - 1 : 0
+            let saved_depth = this.depth
+            if dotted_extra > 0 {
+                this.depth = saved_depth + dotted_extra
+                this.check_depth(this.depth) ! {
+                    this.depth = saved_depth
+                    throw E
+                }
+            }
+            let val_node = this.read_value(doc) ! {
+                this.depth = saved_depth
+                throw E
+            }
+            this.depth = saved_depth
+            this.set_key(doc, tbl_id, saved_depth, path, val_node) !>
+            saw_entry = true
+            if this.strict_v1_0 : this.skip_spaces()
+            else : this.skip_space_and_lines() !>
+            let ch = this.peek()
+            if ch == ',' {
+                this.skip_line_bytes(1)
+                continue
+            }
+            if ch == '}' {
+                this.skip_line_bytes(1)
+                return tbl_node
+            }
+            if this.strict_v1_0 && (ch == '\n' || ch == '\r' || ch == '#') {
+                this.fail("Multi-line inline tables are not allowed in TOML 1.0")
+            }
+            this.fail("Expected ',' or '}' in an inline table")
+        }
+    }
+
+    // `[a.b]` or `[[a.b]]`
+    fn read_table_header(is_array: bool) Array[String] !Error {
+        this.skip_line_bytes(is_array ? 2 : 1)
+        this.skip_spaces()
+        let path = this.read_key_path() !>
+        this.skip_spaces()
+        if this.next() != ']' : this.fail("Expected ']' after a table name")
+        if is_array && this.next() != ']' : this.fail("Expected ']]' after the name of an array table")
+        return path
+    }
+
+    // `a`, `a.b`, `"a b".c`
+    fn read_key_path() Array[String] !Error {
+        let path = Array[String]{}
+        while true {
+            this.skip_spaces()
+            let ch = this.peek()
+            if ch == '"' || ch == '\'' {
+                if this.starts_with("\"\"\"") || this.starts_with("'''") : this.fail("A key cannot be a multi-line string")
+                path.append(this.read_string() !>)
+            } else {
+                let start = this.at
+                while this.at < this.length && is_bare_key_byte(this.byte_at(this.at)) {
+                    this.skip_line_bytes(1)
+                }
+                let len = this.at - start
+                if len == 0 {
+                    if !this.done() && ch >= 0x80 && this.utf8_len_at(this.at) == 0 {
+                        this.fail("The text is not valid UTF-8")
+                    }
+                    this.fail("Expected a key")
+                }
+                path.append(this.slice_string(start, len))
+            }
+            this.skip_spaces()
+            if this.peek() == '.' {
+                this.skip_line_bytes(1)
+                continue
+            }
+            return path
+        }
     }
 }
 
-fn read_multiline_literal(r: Reader) String !Error {
-    r.skip(3)
-    if r.peek() == '\n' : r.next()
-    else if r.peek() == '\r' && r.peek_at(1) == '\n' : r.skip(2)
-
-    let out = ByteBuffer.new(64)
-    while true {
-        if r.done() : r.fail("A multi-line string was not closed")
-        if r.peek() == '\'' {
-            let ended = end_multiline(r, out, '\'') !>
-            if ended : return out.to_string()
-        }
-        let ch = r.next()
-        check_multiline_byte(r, ch) !>
-        out.write_byte(ch)
-    }
-}
-
-// At a quote in a multi-line string: three or more end it, and up to two before those three
-// belong to the string
-fn end_multiline(r: Reader, out: ByteBuffer, quote: u8) bool !Error {
-    let count: uint = 0
-    while r.peek_at(count) == quote : count++
-    if count < 3 : return false
-    if count > 5 : r.fail("Too many quotes at the end of a multi-line string")
-    while count-- > 3 : out.write_byte(r.next())
-    r.skip(3)
-    return true
-}
-
-fn check_multiline_byte(r: Reader, ch: u8) !Error {
-    if ch == '\n' : return
-    if ch == '\r' && r.peek() == '\n' : return
-    if is_control(ch) : r.fail("A string may not hold control characters; escape them")
-}
-
-fn read_escape(r: Reader, out: ByteBuffer) !Error {
-    let ch = r.next()
-    if ch == 'n' : out.write_byte('\n')
-    else if ch == 't' : out.write_byte('\t')
-    else if ch == 'r' : out.write_byte('\r')
-    else if ch == '"' : out.write_byte('"')
-    else if ch == '\\' : out.write_byte('\\')
-    else if ch == 'b' : out.write_byte(8)
-    else if ch == 'f' : out.write_byte(12)
-    else if ch == 'e' : out.write_byte(27)
-    else if ch == 'u' || ch == 'U' || ch == 'x' {
-        let digits: uint = ch == 'U' ? 8 : (ch == 'u' ? 4 : 2)
-        let value: uint = 0
-        let i: uint = 0
-        while i++ < digits {
-            let digit = hex_value(r.peek()) ! r.fail("A \\" + ch.to_ascii_string() + " escape needs " + digits + " hex digits")
-            r.next()
-            value = (value << 4) | digit.to(uint)
-        }
-        if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
-            r.fail("A \\" + ch.to_ascii_string() + " escape must be a Unicode scalar value")
-        }
-        write_utf8(out, value)
-    } else {
-        r.fail("'\\" + ch.to_ascii_string() + "' is not an escape TOML knows")
-    }
+fn is_value_delim(ch: u8) bool $inline {
+    return ch == 0 || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '#' || ch == ',' || ch == ']' || ch == '}'
 }
 
 fn write_utf8(out: ByteBuffer, code: uint) {
@@ -183,69 +485,5 @@ fn write_utf8(out: ByteBuffer, code: uint) {
         out.write_byte((0x80 | ((code >> 12) & 0x3f)).to(u8))
         out.write_byte((0x80 | ((code >> 6) & 0x3f)).to(u8))
         out.write_byte((0x80 | (code & 0x3f)).to(u8))
-    }
-}
-
-fn hex_value(ch: u8) u8 !Error {
-    if ch >= '0' && ch <= '9' : return ch - '0'
-    if ch >= 'a' && ch <= 'f' : return ch - 'a' + 10
-    if ch >= 'A' && ch <= 'F' : return ch - 'A' + 10
-    throw .syntax("'" + ch.to_ascii_string() + "' is not a hex digit", 0, 0)
-}
-
-// `[1, 2, 3]`, over as many lines as it likes
-fn read_array(r: Reader) json.Value !Error {
-    r.next() // `[`
-    let items = Array[json.Value]{}
-    while true {
-        r.skip_space_and_lines() !>
-        if r.done() : r.fail("An array was not closed")
-        if r.peek() == ']' {
-            r.next()
-            return json.new_array(items)
-        }
-        items.append(read_value(r) !>)
-        r.skip_space_and_lines() !>
-        if r.peek() == ',' {
-            r.next()
-            continue
-        }
-        if r.peek() == ']' {
-            r.next()
-            return json.new_array(items)
-        }
-        r.fail("Expected ',' or ']' in an array")
-    }
-}
-
-// `{ a = 1, b = "two" }`; TOML 1.1 lets it run over lines and end with a comma
-fn read_inline_table(r: Reader) json.Value !Error {
-    r.next() // `{`
-    let table = json.new_object()
-    let value_of_table: json.Value = table
-    while true {
-        r.skip_space_and_lines() !>
-        if r.done() : r.fail("An inline table was not closed")
-        if r.peek() == '}' {
-            r.next()
-            return value_of_table
-        }
-        let path = read_key_path(r) !>
-        r.skip_spaces()
-        if r.next() != '=' : r.fail("Expected '=' after a key")
-        r.skip_spaces()
-        let value = read_value(r) !>
-        set_key(r, table, path, value) !>
-        r.skip_space_and_lines() !>
-        let ch = r.peek()
-        if ch == ',' {
-            r.next()
-            continue
-        }
-        if ch == '}' {
-            r.next()
-            return value_of_table
-        }
-        r.fail("Expected ',' or '}' in an inline table")
     }
 }

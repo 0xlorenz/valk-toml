@@ -1,0 +1,181 @@
+use valk.json
+
+/// A lossless TOML value that preserves native TOML dates and times alongside strings,
+/// integers, floats, booleans, arrays, and tables.
+///
+/// Returned by `parse`, `parse_reader`, `parse_file`, and `View.to_value`. Encodes back to
+/// TOML with `encode_value`, `encode_value_into`, or `encode_value_in` without quoting dates
+/// or times.
++ union Value {
+    string(String)
+    int(int)
+    float(float)
+    bool(bool)
+    date(Date)
+    time(Time)
+    local_datetime(LocalDateTime)
+    offset_datetime(OffsetDateTime)
+    array(Array[Value])
+    table(Map[Value])
+
+    + get is_string: bool { return this is .string }
+    + get is_int: bool { return this is .int }
+    + get is_float: bool { return this is .float }
+    + get is_bool: bool { return this is .bool }
+    + get is_date: bool { return this is .date }
+    + get is_time: bool { return this is .time }
+    + get is_local_datetime: bool { return this is .local_datetime }
+    + get is_offset_datetime: bool { return this is .offset_datetime }
+    + get is_array: bool { return this is .array }
+    + get is_table: bool { return this is .table }
+
+    + fn as_string() String !LookupError {
+        match this {
+            .string(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_int() int !LookupError {
+        match this {
+            .int(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_float() float !LookupError {
+        match this {
+            .float(v) => return v
+            .int(v) => return v.to(float)
+            default => throw .missing
+        }
+    }
+
+    + fn as_bool() bool !LookupError {
+        match this {
+            .bool(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_date() Date !LookupError {
+        match this {
+            .date(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_time() Time !LookupError {
+        match this {
+            .time(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_local_datetime() LocalDateTime !LookupError {
+        match this {
+            .local_datetime(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_offset_datetime() OffsetDateTime !LookupError {
+        match this {
+            .offset_datetime(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_array() Array[Value] !LookupError {
+        match this {
+            .array(v) => return v
+            default => throw .missing
+        }
+    }
+
+    + fn as_table() Map[Value] !LookupError {
+        match this {
+            .table(v) => return v
+            default => throw .missing
+        }
+    }
+
+    /// Returns whether this value is a table containing `key`.
+    + fn has(key: String) bool {
+        match this {
+            .table(t) => return t.has(key)
+            default => return false
+        }
+    }
+
+    /// Looks up `key` in a table value.
+    + fn get(key: String) Value !LookupError {
+        match this {
+            .table(t) => return t.get(key) !>
+            default => throw .missing
+        }
+    }
+
+    /// Looks up item `index` in an array value.
+    + fn at(index: uint) Value !LookupError {
+        match this {
+            .array(a) => return a.get(index) !>
+            default => throw .missing
+        }
+    }
+
+    /// Returns the number of entries in a table, items in an array, bytes in a string, or `0`.
+    + get length: uint {
+        match this {
+            .table(t) => return t.length
+            .array(a) => return a.length
+            .string(s) => return s.bytes
+            default => return 0
+        }
+    }
+
+    /// Converts this lossless TOML value into a `json.Value`.
+    ///
+    /// Dates and times become their TOML string representation, matching `decode`.
+    + fn to_json() json.Value {
+        return toml_value_to_json(this, 0)
+    }
+
+    /// Decodes this lossless TOML value into a typed Valk class, struct, or value `T`.
+    + fn to_type[T](deny_unknown_fields: bool (false)) T !Error {
+        return toml_value_to_type[T](this, "", deny_unknown_fields) !>
+    }
+
+    /// Encodes this value back to TOML text.
+    + fn encode() String {
+        return encode_value(this)
+    }
+}
+
+fn toml_value_to_json(v: Value, depth: uint) json.Value {
+    if depth >= ENCODE_MAX_DEPTH : return json.new_string("(too deep)")
+    match v {
+        .string(s) => return json.new_string(s)
+        .int(n) => return json.new_int(n)
+        .float(f) => return json.new_float(f)
+        .bool(b) => return json.new_bool(b)
+        .date(d) => return json.new_string(d.to_string())
+        .time(t) => return json.new_string(t.to_string())
+        .local_datetime(dt) => return json.new_string(dt.to_string())
+        .offset_datetime(dt) => return json.new_string(dt.to_string())
+        .array(arr) => {
+            let out = Array[json.Value]{}
+            each arr as item {
+                out.append(toml_value_to_json(item, depth + 1))
+            }
+            return json.new_array(out)
+        }
+        .table(tbl) => {
+            let out = json.new_object()
+            each tbl as item, key {
+                out.set(key, toml_value_to_json(item, depth + 1))
+            }
+            return out
+        }
+    }
+}

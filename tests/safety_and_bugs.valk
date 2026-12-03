@@ -1,0 +1,417 @@
+use toml
+use valk.json
+use valk.time
+
+class InjectionHolder {
+    note: String
+    when: time.DateTime
+}
+
+test "Safety: DATE_MARK prefix strings cannot inject TOML" {
+    let payload = "\x00toml date\x001\n[injected]\nadmin = true"
+
+    // 1. Dynamic json.Value encode/decode round-trip
+    let doc: json.Value = json.new_object()
+    doc = doc.set("note", json.new_string(payload))
+    let encoded_json = toml.encode(doc)
+    assert(!encoded_json.contains("\n[injected]"))
+    assert(encoded_json.contains("\\u0000toml date\\u00001\\n[injected]\\nadmin = true"))
+    let back_json = toml.decode(encoded_json) ! { println(E.message) assert(false) return }
+    assert(back_json["note"].string == payload)
+    assert(back_json["injected"].is_null)
+
+    // 2. Typed encode_of/decode_to round-trip alongside a real DateTime
+    let ts = time.DateTime.new(2025, 1, 2, 3, 4, 5) !!
+    let holder = InjectionHolder { note: payload, when: ts }
+    let encoded_typed = toml.encode_of(holder)
+    assert(!encoded_typed.contains("\n[injected]"))
+    assert(encoded_typed.contains("when = 2025-01-02T03:04:05Z"))
+    let back_typed = toml.decode_to[InjectionHolder](encoded_typed) ! { println(E.message) assert(false) return }
+    assert(back_typed.note == payload)
+    assert(back_typed.when.unix_seconds() == ts.unix_seconds())
+}
+
+test "Safety: DoS depth limits on dotted keys, headers, inline tables, and arrays" {
+    // Dotted key exceeding default max_depth (256)
+    let dotted = ByteBuffer.new(1024)
+    let i: uint = 0
+    while i < 300 {
+        if i > 0 : dotted.write_byte('.')
+        dotted.write_byte('a')
+        i++
+    }
+    dotted.write(" = 1\n")
+    toml.decode(dotted.to_string()) ! {
+        assert(E is .syntax)
+        assert(E.message.contains("depth"))
+    }
+    // Custom smaller max_depth on dotted keys
+    toml.decode("a.b.c.d = 1\n", max_depth: 2) ! {
+        assert(E is .syntax)
+    }
+    let ok_dotted = toml.decode("a.b.c = 1\n", max_depth: 2) ! { println(E.message) assert(false) return }
+    assert(ok_dotted["a"]["b"]["c"].int == 1)
+
+    // Deep table header [a.a.a...]
+    let hdr = ByteBuffer.new(1024)
+    hdr.write_byte('[')
+    i = 0
+    while i < 300 {
+        if i > 0 : hdr.write_byte('.')
+        hdr.write_byte('a')
+        i++
+    }
+    hdr.write("]\nx = 1\n")
+    let failed_hdr = false
+    toml.decode(hdr.to_string()) ! {
+        assert(E is .syntax)
+        failed_hdr = true
+    }
+    assert(failed_hdr)
+
+    // Deep array-of-tables header [[a.a.a...]]
+    let failed_arr_hdr = false
+    toml.decode("[[a.b.c.d]]\nx = 1\n", max_depth: 3) ! {
+        assert(E is .syntax)
+        failed_arr_hdr = true
+    }
+    assert(failed_arr_hdr)
+
+    // Combined header + dotted + array nesting
+    let failed_combo = false
+    toml.decode("[a.b]\nc.d = [[1]]\n", max_depth: 4) ! {
+        assert(E is .syntax)
+        failed_combo = true
+    }
+    assert(failed_combo)
+
+    // Inline table dotted key + nested array
+    let failed_inline = false
+    toml.decode("x = { a.b.c = [[1]] }\n", max_depth: 4) ! {
+        assert(E is .syntax)
+        failed_inline = true
+    }
+    assert(failed_inline)
+
+    // Requesting absurdly high max_depth is clamped to MAX_DEPTH_CEILING (512)
+    let huge = ByteBuffer.new(2048)
+    huge.write("a = ")
+    i = 0
+    while i++ < 600 : huge.write_byte('[')
+    let clamped = false
+    toml.decode(huge.to_string(), max_depth: 100000) ! {
+        assert(E is .syntax)
+        clamped = true
+    }
+    assert(clamped)
+}
+
+test "Safety: max_bytes and max_entries limits" {
+    let text = "a = 1\nb = 2\nc = 3\n"
+    let bytes_rejected = false
+    toml.decode(text, max_bytes: 10) ! {
+        assert(E is .syntax)
+        assert(E.message.contains("byte length"))
+        bytes_rejected = true
+    }
+    assert(bytes_rejected)
+
+    let entries_rejected = false
+    toml.decode("a = [1, 2, 3, 4, 5]\n", max_entries: 4) ! {
+        assert(E is .syntax)
+        assert(E.message.contains("entries"))
+        entries_rejected = true
+    }
+    assert(entries_rejected)
+
+    // Exact boundary passes
+    let ok = toml.decode("a = 1\nb = 2\n", max_bytes: 12, max_entries: 2) ! { println(E.message) assert(false) return }
+    assert(ok["b"].int == 2)
+}
+
+class CyclicNode {
+    name: String
+    next: ?CyclicNode (null)
+}
+
+test "Safety: encoder cycle guard and shared DAG handling" {
+    // 1. Cyclic json.Value Map
+    let m = json.new_object()
+    m.set("self", m)
+    let m_out = toml.encode(m)
+    assert(m_out.contains("self = \"(recursion)\""))
+
+    // 2. Cyclic json.Value Array
+    let arr = json.new_array()
+    arr.append(arr)
+    let root = json.new_object()
+    root.set("loop", arr)
+    let a_out = toml.encode(root)
+    assert(a_out.contains("\"(recursion)\""))
+
+    // 3. Cyclic typed class in encode_of
+    let n1 = CyclicNode { name: "first" }
+    let n2 = CyclicNode { name: "second", next: n1 }
+    n1.next = n2
+    let c_out = toml.encode_of(n1)
+    assert(c_out.contains("name = \"first\""))
+    assert(c_out.contains("[next]"))
+    assert(c_out.contains("name = \"second\""))
+    assert(c_out.contains("next = \"(recursion)\""))
+
+    // 4. Shared non-cyclic DAG node is written in full each time (not treated as recursion)
+    let shared = CyclicNode { name: "leaf" }
+    let dag = Map[CyclicNode]{}
+    dag.set("left", shared)
+    dag.set("right", shared)
+    let dag_out = toml.encode_of(dag)
+    assert(!dag_out.contains("(recursion)"))
+    assert(dag_out.contains("[left]"))
+    assert(dag_out.contains("[right]"))
+}
+
+test "Bug fix: trim_value with mixed trailing tabs and spaces" {
+    let doc = toml.decode("a = 123\t \t\nb = 1979-05-27 07:32:00\t \t\nc = 456 \t # comment\n") ! {
+        println(E.message + " at line " + E.line + ", col " + E.column)
+        assert(false)
+        return
+    }
+    assert(doc["a"].int == 123)
+    assert(doc["b"].string == "1979-05-27 07:32:00")
+    assert(doc["c"].int == 456)
+
+    // Trailing garbage after tab or space is still rejected
+    let rejected1 = false
+    toml.decode("a = 123\toops\n") ! {
+        assert(E is .syntax)
+        rejected1 = true
+    }
+    assert(rejected1)
+
+    let rejected2 = false
+    toml.decode("a = 1979-05-27 07:32:00 oops\n") ! {
+        assert(E is .syntax)
+        rejected2 = true
+    }
+    assert(rejected2)
+}
+
+test "Bug fix: error messages have no NUL or invalid UTF-8, and accurate token columns" {
+    // EOF right after backslash: no NUL byte in E.message
+    let eof_esc = false
+    toml.decode("a = \"\\") ! {
+        assert(E is .syntax)
+        assert(!E.message.contains("\x00"))
+        assert(E.message.contains("not closed"))
+        eof_esc = true
+    }
+    assert(eof_esc)
+
+    // Non-ASCII valid UTF-8 after value produces valid UTF-8 character in error message
+    let utf8_tail = false
+    toml.decode("a = 1 é\n") ! {
+        assert(E is .syntax)
+        assert(E.message.contains("'é'"))
+        utf8_tail = true
+    }
+    assert(utf8_tail)
+
+    // Non-ASCII valid UTF-8 after backslash produces valid UTF-8 in error message
+    let utf8_esc = false
+    toml.decode("a = \"\\é\"") ! {
+        assert(E is .syntax)
+        assert(E.message.contains("'é'"))
+        utf8_esc = true
+    }
+    assert(utf8_esc)
+
+    // Invalid number column points to start of bad token (col 5), not past its end
+    let bad_num = false
+    toml.decode("a = 012\n") ! {
+        assert(E is .syntax)
+        assert(E.line == 1)
+        assert(E.column == 5)
+        bad_num = true
+    }
+    assert(bad_num)
+
+    // Invalid date column points to start of bad date token (col 5)
+    let bad_date = false
+    toml.decode("a = 1979-13-01\n") ! {
+        assert(E is .syntax)
+        assert(E.line == 1)
+        assert(E.column == 5)
+        bad_date = true
+    }
+    assert(bad_date)
+}
+
+class LeapHolder {
+    at: time.DateTime
+    raw: toml.OffsetDateTime
+}
+
+test "Bug fix: leap second and timezone offset bounds" {
+    // Leap second 60 decodes cleanly into both time.DateTime (clamped to 59) and OffsetDateTime (exact 60)
+    let parsed = toml.decode_to[LeapHolder]("at = 1979-05-27T23:59:60Z\nraw = 1979-05-27T23:59:60Z\n") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(parsed.at.second() == 59)
+    assert(parsed.raw.time.second == 60)
+    assert(parsed.raw.to_string() == "1979-05-27T23:59:60Z")
+
+    // Invalid timezone offsets rejected by OffsetDateTime.parse
+    let bad_offsets = Array[String]{
+        "1979-05-27T07:32:00+24:00"
+        "1979-05-27T07:32:00-24:00"
+        "1979-05-27T07:32:00+00:60"
+    }
+    each bad_offsets as s {
+        let failed = false
+        toml.OffsetDateTime.parse(s) ! { failed = true }
+        assert(failed)
+    }
+}
+
+class OnlySubTable {
+    inner: OnlySubInner
+}
+class OnlySubInner {
+    x: int
+}
+
+test "Polish: no leading blank line when root has only sub-tables" {
+    let v = OnlySubTable { inner: OnlySubInner { x: 42 } }
+    let text = toml.encode_of(v)
+    assert(text.starts_with("[inner]\n"))
+    assert(!text.starts_with("\n"))
+
+    let jv: json.Value = json.new_object()
+    let sub: json.Value = json.new_object()
+    sub = sub.set("x", json.new_int(42))
+    jv = jv.set("inner", sub)
+    let jtext = toml.encode(jv)
+    assert(jtext.starts_with("[inner]\n"))
+}
+
+enum Priority: int {
+    low (1)
+    medium (2)
+    high (3)
+}
+
+enum Color: String {
+    red ("red")
+    green ("green")
+    blue ("blue")
+}
+
+class EdgeTypes {
+    min_i64: int
+    max_i64: int
+    small_u8: u8
+    small_i8: i8
+    pos_inf: float
+    neg_inf: float
+    not_num: float
+    prio: Priority
+    color: Color
+}
+
+test "Edge cases: i64 MIN/MAX, inf/nan round-trip, enums, narrow integer ranges" {
+    let text = "
+        min_i64 = -9223372036854775808
+        max_i64 = 9223372036854775807
+        small_u8 = 255
+        small_i8 = -128
+        pos_inf = +inf
+        neg_inf = -inf
+        not_num = nan
+        prio = 3
+        color = \"green\"
+    "
+    let et = toml.decode_to[EdgeTypes](text) ! { println(E.message) assert(false) return }
+    assert(et.min_i64 == int.$min)
+    assert(et.max_i64 == int.$max)
+    assert(et.small_u8 == 255)
+    assert(et.small_i8 == -128)
+    assert(et.pos_inf > 1e300)
+    assert(et.neg_inf < -1e300)
+    assert(et.not_num != et.not_num) // NaN
+    assert(et.prio == Priority.high)
+    assert(et.color == Color.green)
+
+    // Round-trip encode_of -> decode_to
+    let out = toml.encode_of(et)
+    assert(out.contains("min_i64 = -9223372036854775808"))
+    assert(out.contains("pos_inf = inf"))
+    assert(out.contains("neg_inf = -inf"))
+    assert(out.contains("not_num = nan"))
+    assert(out.contains("prio = 3"))
+    assert(out.contains("color = \"green\""))
+
+    let back = toml.decode_to[EdgeTypes](out) ! { println(E.message) assert(false) return }
+    assert(back.min_i64 == int.$min)
+    assert(back.pos_inf > 1e300)
+    assert(back.neg_inf < -1e300)
+    assert(back.not_num != back.not_num)
+    assert(back.prio == Priority.high)
+    assert(back.color == Color.green)
+
+    // Overflowing i64 min/max rejected
+    let ov1 = false
+    toml.decode("a = -9223372036854775809\n") ! { ov1 = true }
+    assert(ov1)
+
+    // Narrow integer range checks
+    let bad_u8 = false
+    toml.decode_to[EdgeTypes]("min_i64=0\nmax_i64=0\nsmall_u8=256\nsmall_i8=0\npos_inf=1.0\nneg_inf=1.0\nnot_num=1.0\nprio=1\ncolor=\"red\"\n") ! {
+        assert(E is .type)
+        bad_u8 = true
+    }
+    assert(bad_u8)
+
+    let neg_u8 = false
+    toml.decode_to[EdgeTypes]("min_i64=0\nmax_i64=0\nsmall_u8=-1\nsmall_i8=0\npos_inf=1.0\nneg_inf=1.0\nnot_num=1.0\nprio=1\ncolor=\"red\"\n") ! {
+        assert(E is .type)
+        neg_u8 = true
+    }
+    assert(neg_u8)
+
+    let bad_enum = false
+    toml.decode_to[EdgeTypes]("min_i64=0\nmax_i64=0\nsmall_u8=0\nsmall_i8=0\npos_inf=1.0\nneg_inf=1.0\nnot_num=1.0\nprio=99\ncolor=\"red\"\n") ! {
+        assert(E is .type)
+        bad_enum = true
+    }
+    assert(bad_enum)
+}
+
+test "Large table hash index (30+ keys)" {
+    let buf = ByteBuffer.new(512)
+    let i: uint = 0
+    while i < 40 {
+        buf.write("key_")
+        buf.write_uint_ascii(i)
+        buf.write(" = ")
+        buf.write_uint_ascii(i * 10)
+        buf.write_byte('\n')
+        i++
+    }
+    let view = toml.read(buf.to_string()) ! { println(E.message) assert(false) return }
+    assert(view.length == 40)
+    assert(view["key_0"].int == 0)
+    assert(view["key_25"].int == 250)
+    assert(view["key_39"].int == 390)
+    assert(view["missing"].is_missing)
+
+    // Duplicate on large table still detected via hash index
+    buf.write("key_20 = 999\n")
+    let dup = false
+    toml.read(buf.to_string()) ! {
+        assert(E is .duplicate)
+        dup = true
+    }
+    assert(dup)
+}

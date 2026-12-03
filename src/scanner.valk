@@ -1,0 +1,392 @@
+// Pull-based streaming TOML scanner that yields events without allocating a document tree.
+
+- type ScanBytes (local &[u8])
+
+/// A streaming event yielded by `Scanner.next()`.
++ union Event {
+    /// A `[table.path]` header.
+    table(Array[String])
+    /// An `[[array.of.tables]]` header.
+    array_table(Array[String])
+    /// A key (or dotted key path) preceding a value in a table or inline table.
+    key(Array[String])
+    string(String)
+    int(int)
+    float(float)
+    bool(bool)
+    date(Date)
+    time(Time)
+    local_datetime(LocalDateTime)
+    offset_datetime(OffsetDateTime)
+    array_start
+    array_end
+    inline_table_start
+    inline_table_end
+    eof
+}
+
+enum ScanState {
+    root
+    value
+    array_first
+    array_next
+    inline_first
+    inline_next
+    done
+}
+
+enum ScanContainer {
+    root_value
+    array
+    inline_table
+}
+
+/// A pull-based streaming TOML scanner over a `String` or borrowed `local &[u8]`.
+///
+/// Streams TOML tokens (`Event`) in O(depth) memory without building a document tree.
+/// Enforces UTF-8 validity, TOML syntax, `max_depth`, `max_bytes`, `max_entries`, and
+/// optional `strict_v1_0` mode.
+///
+/// ```valk
+/// let scanner = toml.Scanner.new(text) ! panic(E.message)
+/// while true {
+///     let ev = scanner.next() ! panic(E.message)
+///     if ev is .eof : break
+/// }
+/// ```
++ local struct Scanner {
+    - r: Reader[ScanBytes]
+    - state: ScanState (ScanState.root)
+    - stack: Array[ScanContainer] (.{})
+    - table_depth: uint (0)
+
+    /// Creates a streaming scanner over `text` (accepts `String`, `ByteBuffer`, or `local &[u8]`).
+    + static fn new(text: local &[u8], max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) Scanner !Error {
+        if max_bytes > 0 && text.length > max_bytes {
+            throw .syntax("TOML input exceeds the maximum byte length of " + max_bytes, 1, 1)
+        }
+        return Scanner {
+            r: Reader[ScanBytes] {
+                source: text
+                length: text.length
+                max_depth: clamp_depth(max_depth)
+                max_entries: max_entries
+                strict_v1_0: strict_v1_0
+            }
+        }
+    }
+
+    /// Current 1-based line number of the scanner cursor.
+    + get line: uint { return this.r.line }
+
+    /// Current 1-based column number of the scanner cursor.
+    + get column: uint { return this.r.column }
+
+    /// Reads and returns the next TOML `Event`, or `.eof` at the end of input.
+    + fn next() Event !Error {
+        match this.state {
+            ScanState.done => return .eof
+            ScanState.root => {
+                this.r.skip_space_and_lines() !>
+                if this.r.done() {
+                    this.state = ScanState.done
+                    return .eof
+                }
+                if this.r.peek() == '[' {
+                    let is_array = this.r.peek_at(1) == '['
+                    let path = this.r.read_table_header(is_array) !>
+                    this.r.check_depth(path.length) !>
+                    this.r.add_entry() !>
+                    this.r.end_of_line() !>
+                    this.table_depth = path.length
+                    this.r.depth = path.length
+                    return is_array ? .array_table(path) : .table(path)
+                }
+                let path = this.r.read_key_path() !>
+                if path.length > 1 : this.r.check_depth(this.table_depth + path.length - 1) !>
+                this.r.skip_spaces()
+                if this.r.next() != '=' : this.r.fail("Expected '=' after a key")
+                this.r.skip_spaces()
+                this.r.add_entry() !>
+                this.stack.append(ScanContainer.root_value)
+                this.state = ScanState.value
+                return .key(path)
+            }
+            ScanState.value => {
+                return this.scan_value() !>
+            }
+            ScanState.array_first => {
+                this.r.skip_space_and_lines() !>
+                if this.r.done() : this.r.fail("An array was not closed")
+                if this.r.peek() == ']' {
+                    this.r.skip_line_bytes(1)
+                    this.stack.pop_last() _
+                    this.r.depth--
+                    this.finish_value() !>
+                    return .array_end
+                }
+                this.r.add_entry() !>
+                return this.scan_value() !>
+            }
+            ScanState.array_next => {
+                this.r.skip_space_and_lines() !>
+                if this.r.done() : this.r.fail("An array was not closed")
+                let ch = this.r.peek()
+                if ch == ']' {
+                    this.r.skip_line_bytes(1)
+                    this.stack.pop_last() _
+                    this.r.depth--
+                    this.finish_value() !>
+                    return .array_end
+                }
+                if ch == ',' {
+                    this.r.skip_line_bytes(1)
+                    this.r.skip_space_and_lines() !>
+                    if this.r.done() : this.r.fail("An array was not closed")
+                    if this.r.peek() == ']' {
+                        this.r.skip_line_bytes(1)
+                        this.stack.pop_last() _
+                        this.r.depth--
+                        this.finish_value() !>
+                        return .array_end
+                    }
+                    this.r.add_entry() !>
+                    return this.scan_value() !>
+                }
+                this.r.fail("Expected ',' or ']' in an array")
+            }
+            ScanState.inline_first => {
+                if this.r.strict_v1_0 : this.r.skip_spaces()
+                else : this.r.skip_space_and_lines() !>
+                if this.r.done() : this.r.fail("An inline table was not closed")
+                if this.r.peek() == '}' {
+                    this.r.skip_line_bytes(1)
+                    this.stack.pop_last() _
+                    this.r.depth--
+                    this.finish_value() !>
+                    return .inline_table_end
+                }
+                let path = this.r.read_key_path() !>
+                if path.length > 1 : this.r.check_depth(this.r.depth + path.length - 1) !>
+                this.r.skip_spaces()
+                if this.r.next() != '=' : this.r.fail("Expected '=' after a key")
+                this.r.skip_spaces()
+                this.r.add_entry() !>
+                this.state = ScanState.value
+                return .key(path)
+            }
+            ScanState.inline_next => {
+                if this.r.strict_v1_0 : this.r.skip_spaces()
+                else : this.r.skip_space_and_lines() !>
+                if this.r.done() : this.r.fail("An inline table was not closed")
+                let ch = this.r.peek()
+                if ch == '}' {
+                    this.r.skip_line_bytes(1)
+                    this.stack.pop_last() _
+                    this.r.depth--
+                    this.finish_value() !>
+                    return .inline_table_end
+                }
+                if ch == ',' {
+                    this.r.skip_line_bytes(1)
+                    if this.r.strict_v1_0 : this.r.skip_spaces()
+                    else : this.r.skip_space_and_lines() !>
+                    if this.r.done() : this.r.fail("An inline table was not closed")
+                    if this.r.peek() == '}' {
+                        if this.r.strict_v1_0 : this.r.fail("Trailing commas in inline tables are not allowed in TOML 1.0")
+                        this.r.skip_line_bytes(1)
+                        this.stack.pop_last() _
+                        this.r.depth--
+                        this.finish_value() !>
+                        return .inline_table_end
+                    }
+                    let path = this.r.read_key_path() !>
+                    if path.length > 1 : this.r.check_depth(this.r.depth + path.length - 1) !>
+                    this.r.skip_spaces()
+                    if this.r.next() != '=' : this.r.fail("Expected '=' after a key")
+                    this.r.skip_spaces()
+                    this.r.add_entry() !>
+                    this.state = ScanState.value
+                    return .key(path)
+                }
+                if this.r.strict_v1_0 && (ch == '\n' || ch == '\r' || ch == '#') {
+                    this.r.fail("Multi-line inline tables are not allowed in TOML 1.0")
+                }
+                this.r.fail("Expected ',' or '}' in an inline table")
+            }
+        }
+    }
+
+    fn finish_value() !Error {
+        if this.stack.length == 0 {
+            this.state = ScanState.root
+            return
+        }
+        let top = this.stack[this.stack.length - 1]
+        match top {
+            ScanContainer.root_value => {
+                this.stack.pop_last() _
+                this.r.end_of_line() !>
+                this.state = ScanState.root
+            }
+            ScanContainer.array => {
+                this.state = ScanState.array_next
+            }
+            ScanContainer.inline_table => {
+                this.state = ScanState.inline_next
+            }
+        }
+    }
+
+    fn scan_value() Event !Error {
+        let ch = this.r.peek()
+        if ch == '"' || ch == '\'' {
+            let text = this.r.read_string() !>
+            this.finish_value() !>
+            return .string(text)
+        }
+        if ch == '[' {
+            this.r.depth++
+            this.r.check_depth(this.r.depth) !>
+            this.r.skip_line_bytes(1)
+            this.stack.append(ScanContainer.array)
+            this.state = ScanState.array_first
+            return .array_start
+        }
+        if ch == '{' {
+            this.r.depth++
+            this.r.check_depth(this.r.depth) !>
+            this.r.skip_line_bytes(1)
+            this.stack.append(ScanContainer.inline_table)
+            this.state = ScanState.inline_first
+            return .inline_table_start
+        }
+        if ch == 't' || ch == 'f' {
+            if this.r.starts_with("true") && is_value_delim(this.r.peek_at(4)) {
+                this.r.skip_line_bytes(4)
+                this.finish_value() !>
+                return .bool(true)
+            }
+            if this.r.starts_with("false") && is_value_delim(this.r.peek_at(5)) {
+                this.r.skip_line_bytes(5)
+                this.finish_value() !>
+                return .bool(false)
+            }
+            this.r.fail("Expected a value")
+        }
+        return this.scan_number_or_date() !>
+    }
+
+    fn scan_number_or_date() Event !Error {
+        let start = this.r.at
+        let end = start
+        while end < this.r.length {
+            let ch = this.r.byte_at(end)
+            if ch == ',' || ch == ']' || ch == '}' || ch == '#' || ch == '\n' || ch == '\r' : break
+            end++
+        }
+        while end > start && (this.r.byte_at(end - 1) == ' ' || this.r.byte_at(end - 1) == '\t') {
+            end--
+        }
+        if end == start : this.r.fail("Expected a value")
+        let tok_end = this.r.find_token_end(start, end)
+        let len = tok_end - start
+        let bytes = this.r.view(start, len)
+
+        if looks_like_date_bytes(bytes) {
+            let parsed = parse_temporal_bytes(bytes, this.r.strict_v1_0)
+            if parsed.kind == TemporalKind.none {
+                this.r.check_token_utf8(start, len) !>
+                this.r.fail("'" + this.r.slice_string(start, len) + "' is not a valid date or time")
+            }
+            this.r.skip_line_bytes(len)
+            this.finish_value() !>
+            match parsed.kind {
+                TemporalKind.date => return .date(parsed.date)
+                TemporalKind.time => return .time(parsed.time)
+                TemporalKind.local_datetime => return .local_datetime(LocalDateTime { date: parsed.date, time: parsed.time })
+                default => return .offset_datetime(OffsetDateTime {
+                    date: parsed.date
+                    time: parsed.time
+                    offset_minutes: parsed.offset_minutes
+                    is_utc: parsed.is_utc
+                })
+            }
+        }
+        if bytes.equals("inf") || bytes.equals("+inf") {
+            this.r.skip_line_bytes(len)
+            this.finish_value() !>
+            return .float(parse_float_str("inf") !? 0.0)
+        }
+        if bytes.equals("-inf") {
+            this.r.skip_line_bytes(len)
+            this.finish_value() !>
+            return .float(parse_float_str("-inf") !? 0.0)
+        }
+        if bytes.equals("nan") || bytes.equals("+nan") || bytes.equals("-nan") {
+            this.r.skip_line_bytes(len)
+            this.finish_value() !>
+            return .float(parse_float_str("nan") !? 0.0)
+        }
+        if len > 2 && bytes[0] == '0' {
+            let prefix = bytes[1]
+            let base: uint = prefix == 'x' ? 16 : (prefix == 'o' ? 8 : (prefix == 'b' ? 2 : 0))
+            if base > 0 {
+                let val = this.r.parse_base_bytes(start, len, base) !>
+                this.r.skip_line_bytes(len)
+                this.finish_value() !>
+                return .int(val)
+            }
+        }
+        let i: uint = 0
+        let negative = false
+        if bytes[0] == '+' || bytes[0] == '-' {
+            negative = bytes[0] == '-'
+            i++
+        }
+        let first = i
+        i = digit_run_bytes(bytes, i, 10)
+        if i == first {
+            this.r.check_token_utf8(start, len) !>
+            this.r.fail("'" + this.r.slice_string(start, len) + "' is not a number")
+        }
+        if bytes[first] == '0' && i > first + 1 {
+            this.r.fail("'" + this.r.slice_string(start, len) + "' has a leading zero")
+        }
+        let is_float = false
+        if i < len && bytes[i] == '.' {
+            let from = ++i
+            i = digit_run_bytes(bytes, i, 10)
+            if i == from {
+                this.r.check_token_utf8(start, len) !>
+                this.r.fail("'" + this.r.slice_string(start, len) + "' needs digits after the '.'")
+            }
+            is_float = true
+        }
+        if i < len && (bytes[i] == 'e' || bytes[i] == 'E') {
+            i++
+            if i < len && (bytes[i] == '+' || bytes[i] == '-') : i++
+            let from = i
+            i = digit_run_bytes(bytes, i, 10)
+            if i == from {
+                this.r.check_token_utf8(start, len) !>
+                this.r.fail("'" + this.r.slice_string(start, len) + "' needs digits in its exponent")
+            }
+            is_float = true
+        }
+        if i != len {
+            this.r.check_token_utf8(start, len) !>
+            this.r.fail("'" + this.r.slice_string(start, len) + "' is not a number")
+        }
+        if is_float {
+            let num = this.r.parse_float_bytes(bytes) ! this.r.fail("'" + this.r.slice_string(start, len) + "' is not a number")
+            this.r.skip_line_bytes(len)
+            this.finish_value() !>
+            return .float(num)
+        }
+        let whole = parse_decimal_int(bytes, first, negative) ?! this.r.fail("'" + this.r.slice_string(start, len) + "' does not fit in 64 bits")
+        this.r.skip_line_bytes(len)
+        this.finish_value() !>
+        return .int(whole)
+    }
+}

@@ -1,145 +1,152 @@
-use valk.json
+// Table and key path resolution on the flat-arena `Doc`.
+//
+// Tracks what created each table (`implicit`, `header`, `dotted`, `closed`) and whether an
+// array is a `[[table_array]]` or a value array, enforcing all TOML 1.1/1.0 redefinition rules
+// as well as nesting depth and entry-count DoS limits.
 
-// Where a value goes. A table is a `Map[json.Value]`, and its members are written into its own
-// map, so `[[servers]]` can hand back the table that the keys after it belong to.
-
-// What made a table, which decides what may still be written into it. A table the reader has no
-// kind for is part of an inline table or of an array value, and is closed.
 enum Kind {
-    // The parent of a `[header]`, which a `[header]` of its own may still define
+    // Created as a parent of a `[header]`, which a `[header]` of its own may still define
     implicit
     // `[name]`, one table of `[[name]]`, or the root
     header
-    // Made by a dotted key, which more dotted keys may add to and a header may not
+    // Created by a dotted key, which more dotted keys may add to and a header may not
     dotted
-    // The array of `[[name]]`; any other array is a value
-    table_array
+    // Inline table or value inside an array: closed to headers and dotted keys
+    closed
 }
 
-fn node_id(node: json.Value) uint {
-    match node {
-        Map[json.Value] as object => return object.@cast(ptr).@cast(uint)
-        Array[json.Value] as array => return array.@cast(ptr).@cast(uint)
-        default => return 0
-    }
-}
-
-fn kind_of(r: Reader, node: json.Value) ?Kind {
-    return r.kinds.get(node_id(node)) !? null
-}
-
-fn make_table(r: Reader, parent: Map[json.Value], name: String, kind: Kind) Map[json.Value] {
-    let made = json.new_object()
-    parent.set(name, made)
-    r.kinds.set(node_id(made), kind)
-    return made
-}
-
-// Walks the path of a `[header]`, making the tables that are not there yet, and returns the
-// last one. A step that lands on an array of tables follows its last table, which is what
-// `[[a]]` then `[a.b]` means.
-fn header_parent(r: Reader, root: Map[json.Value], path: Array[String]) Map[json.Value] !Error {
-    let current = root
-    let i: uint = 0
-    while i + 1 < path.length {
-        let name = path.get(i++) !? ""
-        let child = current.get(name) ! {
-            current = make_table(r, current, name, Kind.implicit)
-            continue
-        }
-        let kind = kind_of(r, child)
-        match child {
-            Map[json.Value] as object => {
-                if !isset(kind) : r.fail_duplicate("'" + name + "' is an inline table, which cannot be added to")
-                current = object
+extend Reader[S] {
+    // Walks the path of a `[header]` or `[[header]]`, creating implicit parent tables as needed,
+    // and returns the table ID of the parent of the final key.
+    fn header_parent(doc: Doc, root_table: u32, path: Array[String]) u32 !Error {
+        this.check_depth(path.length) !>
+        let current = root_table
+        let i: uint = 0
+        while i + 1 < path.length {
+            let name = path.get(i++) !? ""
+            let child_node = doc.table_find(current, name)
+            if child_node == 0 {
+                this.add_entry() !>
+                let made_node = doc.new_table_node(Kind.implicit)
+                doc.table_set(current, name, made_node)
+                current = doc.nodes[made_node.to(uint)].a
+                continue
             }
-            Array[json.Value] as array => {
-                if kind != Kind.table_array : r.fail_duplicate("'" + name + "' is an array value, which cannot be added to")
-                let last = array.get(array.length - 1) ! r.fail_duplicate("'" + name + "' is an empty array")
-                match last {
-                    Map[json.Value] as object => current = object
-                    default => r.fail_duplicate("'" + name + "' holds values, not tables")
+            let node = doc.nodes[child_node.to(uint)]
+            if node.tag == NODE_TABLE {
+                let tbl = doc.tables[node.a.to(uint)]
+                if tbl.kind == Kind.closed : this.fail_duplicate("'" + name + "' is an inline table, which cannot be added to")
+                current = node.a
+            } else if node.tag == NODE_ARRAY {
+                let arr = doc.arrays[node.a.to(uint)]
+                if !arr.is_table_array : this.fail_duplicate("'" + name + "' is an array value, which cannot be added to")
+                if arr.items.length == 0 : this.fail_duplicate("'" + name + "' is an empty array")
+                let last_node_id = arr.items[arr.items.length - 1]
+                let last_node = doc.nodes[last_node_id.to(uint)]
+                if last_node.tag != NODE_TABLE : this.fail_duplicate("'" + name + "' holds values, not tables")
+                current = last_node.a
+            } else {
+                this.fail_duplicate("'" + name + "' is a value, so nothing can be written inside it")
+            }
+        }
+        return current
+    }
+
+    // `key = value` inside `table_id` (which lives at nesting depth `base_depth`).
+    // A dotted key may only pass through tables created by dotted keys.
+    fn set_key(doc: Doc, table_id: u32, base_depth: uint, path: Array[String], value_node: u32) !Error {
+        if path.length == 0 : this.fail("A value needs a key")
+        if path.length > 1 {
+            this.check_depth(base_depth + path.length - 1) !>
+        }
+        let parent = table_id
+        let i: uint = 0
+        while i + 1 < path.length {
+            let name = path.get(i++) !? ""
+            let child_node = doc.table_find(parent, name)
+            if child_node == 0 {
+                this.add_entry() !>
+                let made_node = doc.new_table_node(Kind.dotted)
+                doc.table_set(parent, name, made_node)
+                parent = doc.nodes[made_node.to(uint)].a
+                continue
+            }
+            let node = doc.nodes[child_node.to(uint)]
+            if node.tag == NODE_TABLE {
+                let tbl = doc.tables[node.a.to(uint)]
+                if tbl.kind != Kind.dotted {
+                    this.fail_duplicate("'" + join_path(path, i) + "' is already defined, so a dotted key cannot add to it")
                 }
-            }
-            default => r.fail_duplicate("'" + name + "' is a value, so nothing can be written inside it")
-        }
-    }
-    return current
-}
-
-// `key = value` inside the table that is open; a dotted key may only pass through tables that
-// dotted keys made
-fn set_key(r: Reader, table: Map[json.Value], path: Array[String], value: json.Value) !Error {
-    if path.length == 0 : r.fail("A value needs a key")
-    let parent = table
-    let i: uint = 0
-    while i + 1 < path.length {
-        let name = path.get(i++) !? ""
-        let child = parent.get(name) ! {
-            parent = make_table(r, parent, name, Kind.dotted)
-            continue
-        }
-        let kind = kind_of(r, child)
-        match child {
-            Map[json.Value] as object => {
-                if kind != Kind.dotted : r.fail_duplicate("'" + join_path(path, i) + "' is already defined, so a dotted key cannot add to it")
-                parent = object
-            }
-            default => r.fail_duplicate("'" + join_path(path, i) + "' is a value, so nothing can be written inside it")
-        }
-    }
-    let name = path.get(path.length - 1) !? ""
-    if parent.has(name) : r.fail_duplicate("'" + join_path(path, path.length) + "' is given twice")
-    parent.set(name, value)
-}
-
-// `[a.b]`: the table the keys after it belong to
-fn open_table(r: Reader, root: Map[json.Value], path: Array[String]) Map[json.Value] !Error {
-    if path.length == 0 : r.fail("A table needs a name")
-    let parent = header_parent(r, root, path) !>
-    let name = path.get(path.length - 1) !? ""
-    let existing = parent.get(name) ! return make_table(r, parent, name, Kind.header)
-    match existing {
-        Map[json.Value] as object => {
-            // Made as the parent of another one, which TOML allows: `[a.b]` before `[a]`
-            if kind_of(r, existing) == Kind.implicit {
-                r.kinds.set(node_id(existing), Kind.header)
-                return object
+                parent = node.a
+            } else {
+                this.fail_duplicate("'" + join_path(path, i) + "' is a value, so nothing can be written inside it")
             }
         }
-        default => {}
+        let name = path.get(path.length - 1) !? ""
+        if doc.table_find(parent, name) != 0 {
+            this.fail_duplicate("'" + join_path(path, path.length) + "' is given twice")
+        }
+        this.add_entry() !>
+        doc.table_set(parent, name, value_node)
     }
-    r.fail_duplicate("The table '" + join_path(path, path.length) + "' is given twice")
+
+    // `[a.b]`: returns the table ID the following keys belong to.
+    fn open_table(doc: Doc, root_table: u32, path: Array[String]) u32 !Error {
+        if path.length == 0 : this.fail("A table needs a name")
+        let parent = this.header_parent(doc, root_table, path) !>
+        let name = path.get(path.length - 1) !? ""
+        let existing_node = doc.table_find(parent, name)
+        if existing_node == 0 {
+            this.add_entry() !>
+            let made_node = doc.new_table_node(Kind.header)
+            doc.table_set(parent, name, made_node)
+            return doc.nodes[made_node.to(uint)].a
+        }
+        let node = doc.nodes[existing_node.to(uint)]
+        if node.tag == NODE_TABLE {
+            let tbl = doc.tables[node.a.to(uint)]
+            if tbl.kind == Kind.implicit {
+                tbl.kind = Kind.header
+                return node.a
+            }
+        }
+        this.fail_duplicate("The table '" + join_path(path, path.length) + "' is given twice")
+    }
+
+    // `[[a.b]]`: appends a new table to the array of tables at `path` and returns its table ID.
+    fn open_array_table(doc: Doc, root_table: u32, path: Array[String]) u32 !Error {
+        if path.length == 0 : this.fail("A table needs a name")
+        let parent = this.header_parent(doc, root_table, path) !>
+        let name = path.get(path.length - 1) !? ""
+        this.add_entry() !>
+        let existing_node = doc.table_find(parent, name)
+        if existing_node == 0 {
+            let made_node = doc.new_table_node(Kind.header)
+            let arr_node = doc.new_array_node(true)
+            doc.array_push(doc.nodes[arr_node.to(uint)].a, made_node)
+            doc.table_set(parent, name, arr_node)
+            return doc.nodes[made_node.to(uint)].a
+        }
+        let node = doc.nodes[existing_node.to(uint)]
+        if node.tag == NODE_ARRAY {
+            let arr = doc.arrays[node.a.to(uint)]
+            if arr.is_table_array {
+                let made_node = doc.new_table_node(Kind.header)
+                arr.items.append(made_node)
+                return doc.nodes[made_node.to(uint)].a
+            }
+        }
+        this.fail_duplicate("'" + join_path(path, path.length) + "' is not an array of tables")
+    }
 }
 
-// `[[a.b]]`: another table in the array at that path, which the keys after it belong to
-fn open_array_table(r: Reader, root: Map[json.Value], path: Array[String]) Map[json.Value] !Error {
-    if path.length == 0 : r.fail("A table needs a name")
-    let parent = header_parent(r, root, path) !>
-    let name = path.get(path.length - 1) !? ""
-    let made = json.new_object()
-    r.kinds.set(node_id(made), Kind.header)
-    let existing = parent.get(name) ! {
-        let array = json.new_array()
-        array.append(made)
-        parent.set(name, array)
-        r.kinds.set(node_id(array), Kind.table_array)
-        return made
-    }
-    if kind_of(r, existing) == Kind.table_array {
-        existing.array.append(made)
-        return made
-    }
-    r.fail_duplicate("'" + join_path(path, path.length) + "' is not an array of tables")
-}
-
-// The first `count` names of `path`, as they would be written
+// The first `count` names of `path`, formatted as TOML keys.
 fn join_path(path: Array[String], count: uint) String {
     let out = ByteBuffer.new(32)
     each path as name, index {
         if index >= count : break
         if index > 0 : out.write_byte('.')
-        out.write(encode_key(name))
+        write_toml_key(out, name)
     }
-    return out.to_string()
+    return out.into_string()
 }

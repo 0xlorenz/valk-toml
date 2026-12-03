@@ -1,10 +1,10 @@
-
 # valk-toml
 
-TOML for [Valk](https://valk-lang.dev): reading and writing, straight into and out of your own
-classes. Purely written in Valk, with no os-package dependencies.
+TOML 1.1 (and strict 1.0) for [Valk](https://valk-lang.dev): ergonomic high-level config
+decoding/encoding alongside zero-copy, streaming, allocation-light performance APIs. Purely
+written in Valk with zero `@unsafe` and no external dependencies.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.10.1 or newer.
 
 ## Install
 
@@ -12,11 +12,10 @@ Requires Valk 0.9.1 or newer.
 vman install github.com/0xlorenz/valk-toml
 ```
 
-## Example
+## Quick start (Simple APIs)
 
 ```rust
 use toml
-use valk.fs
 
 class Server {
     host: String ("127.0.0.1")
@@ -30,19 +29,20 @@ class Settings {
 }
 
 fn main() {
-    let text = fs.read("config.toml") ! panic("Cannot read config.toml")
-    let settings = toml.decode_to[Settings](text) ! panic(E.message)
+    let settings = toml.decode_file_to[Settings]("config.toml", deny_unknown_fields: true) ! panic(E.message)
     println(settings.server.port)
 
-    fs.write("config.toml", toml.encode_of(settings)) ! panic("Cannot write config.toml")
+    let text = toml.encode_of(settings)
+    println(text)
 }
 ```
 
 Every field of the class must be in the file, unless it is nullable or has a default. The
 error names the key: `'server.host' is missing`, `'server.port' should be an integer that fits the
-field`. A syntax error also sets `E.line` and `E.column`.
+field`, or `'server.typo' is an unknown field` when `deny_unknown_fields: true` is enabled. A
+syntax error also sets `E.line` and `E.column` pointing to the start of the offending token.
 
-### Field tags
+### Field tags & custom hooks
 
 Field metadata tags customize how fields are encoded and decoded:
 
@@ -59,61 +59,98 @@ class Server {
 - `` `toml: "-"` `` or `$tag(toml: "-")`: skips the field on encode and fills its default value on decode.
 - `$tag(omitempty)` (or `` `toml: "name", omitempty` ``): omits zero, empty, or null values on encode, and allows missing keys on decode when the field has a default value.
 
-## When the shape is not fixed
+Custom types can implement public TOML hooks:
+- `to_toml() toml.Value` / `static from_toml(value: toml.Value) SELF !toml.Error`
+- `to_toml_string() String` / `static from_toml_string(raw: String) SELF !toml.Error`
+- `to_json_string()` / `from_json_value(value: json.Value)` (also supported for JSON interop)
 
-`decode` returns a `json.Value`, which is the same document type the standard library's `json`
-package uses, so everything that works with JSON works here:
+Supported containers include `Array`, `HashMap` (String and integer keys), `FlatMap` (String
+and integer keys), `HashSet`, `Deque`, and integer- or string-backed `enum` types.
 
-```rust
-let document = toml.decode(text) ! panic("%{E.message}")
-println(document["server"]["port"].int)
-println(document["tags"][0].string)
-each document["servers"].array as server : println(server["name"].string)
-```
+### Dynamic & lossless documents
 
-`toml.encode(document)` writes one back out.
+- **JSON-compatible**: `toml.decode(text)` returns a `json.Value` (dates/times stay as their
+  original text), and `toml.encode(document)` writes one back out.
+- **Lossless TOML**: `toml.parse(text)` returns a `toml.Value` preserving native `toml.Date`,
+  `toml.Time`, `toml.LocalDateTime`, and `toml.OffsetDateTime` values alongside strings,
+  integers, floats, booleans, arrays, and tables. `toml.encode_value(value)` writes dates and
+  times back unquoted.
+- **Files & streams**: `decode_file`, `decode_file_to`, `parse_file`, `decode_reader`,
+  `decode_reader_to`, and `parse_reader` stream with bounded `max_bytes` enforcement and return
+  a `toml.ReadError` (`.io(io.IoError)` or `.toml(toml.Error)`).
 
-## What it reads
+## High-performance APIs
 
-Everything a configuration file uses: comments, bare and quoted keys, dotted keys, basic and
-literal strings with their multi-line forms and escapes, integers in decimal, hex, octal and
-binary with `_` separators, floats with exponents and `inf`/`nan`, booleans, arrays over as many
-lines as they like, inline tables, `[table]`, `[a.nested.table]` and `[[arrays of tables]]`.
-It follows TOML 1.1, and so 1.0, and passes the whole [toml-test](https://github.com/toml-lang/toml-test)
-suite for both versions. Arrays and inline tables may be nested 256 deep.
+Alongside the simple `String` APIs, `valk-toml` provides safe, allocation-light primitives:
 
-In your own classes, a `time.DateTime` field (or `?time.DateTime`, or `Array[time.DateTime]`)
-takes a TOML date or date and time. One with an offset is converted to UTC, one without is taken
-as UTC, and a date alone is its midnight; a time of day on its own does not fit a `DateTime`.
-`encode_of` writes such a field as a date and time in UTC, and leaves out fields that are null.
+- **Zero-copy `local &[u8]` inputs**: `decode`, `decode_to`, `parse`, `read`, `validate`, and
+  `Scanner.new` all accept `String` or borrowed `local &[u8]` (`ByteBuffer`, byte slices).
+- **Zero-copy `View`**: `toml.read(text)` parses into a compact flat-arena `View` with no
+  `json.Value` boxing, no `HashMap` allocations for small tables, and zero-copy slicing for
+  unescaped strings on `String` inputs:
+  ```rust
+  let view = toml.read(text) ! panic(E.message)
+  let port = view["server"]["port"].int
+  let host = view["server"]["host"].string
+  ```
+- **Fast validation**: `toml.validate(text)` validates UTF-8, TOML syntax, duplicate
+  keys/tables, and DoS limits without materializing value trees.
+- **Streaming `Scanner`**: `toml.Scanner.new(text)` is a zero-copy pull-parser yielding
+  `toml.Event` tokens in O(depth) memory without allocating a document tree.
+- **Streaming & buffer-reusing encoders**:
+  - `encode_into(value, writer)` / `encode_of_into(value, writer)` / `encode_value_into(value, writer)` write directly into `ByteBuffer` or any `io.Writer`.
+  - `encode_in(value, out_slice)` / `encode_of_in(value, out_slice)` / `encode_value_in(value, out_slice)` encode into a caller-provided `local mut &[u8]` buffer.
+- **Direct typed encoding & decoding**: `decode_to[T]` decodes directly from the compact `Doc`
+  without building a `json.Value` tree, and `encode_of(value)` writes `T` directly into a
+  single output buffer with push/pop path tracking.
 
-`decode` passes dates through as the text they were written as: `1979-05-27T07:32:00Z` stays
-exactly that.
+## Native dates and times
+
+- `toml.Date` (`YYYY-MM-DD`)
+- `toml.Time` (`HH:MM:SS[.fffffffff]`, including leap second `60` and nanosecond precision)
+- `toml.LocalDateTime` (`YYYY-MM-DDTHH:MM:SS[.fffffffff]`)
+- `toml.OffsetDateTime` (`YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|±HH:MM)`)
+- `time.DateTime`: accepts TOML `Date` (midnight UTC), `LocalDateTime` (treated as UTC), and
+  `OffsetDateTime` (converted to UTC; leap second `60` is clamped to `59` since `time.DateTime`
+  does not represent leap seconds), and encodes as ISO-8601 UTC.
+
+## Safety & DoS limits
+
+All parsers and encoders enforce safe defaults against untrusted input:
+
+- `max_depth` (default `256`, clamped to `512`): bounds nesting across arrays, inline tables,
+  dotted keys (`a.b.c = 1`), table headers (`[a.b.c]`), and array-of-tables headers.
+- `max_bytes` (default `64 MiB`, `0` disables): bounds input size before parsing and while
+  streaming from `io.Reader` / files.
+- `max_entries` (default `1_000_000`, `0` disables): bounds total keys, tables, and array items.
+- `strict_v1_0` (default `false`): rejects TOML 1.1 additions (`\e`, `\xHH`, multi-line inline
+  tables, trailing commas in inline tables, and omitted seconds in times).
+- **Encoder guards**: recursion depth cap (`512`) and cycle detection emit `"(too deep)"` or
+  `"(recursion)"` without overflowing the coroutine stack, while encoding shared non-cyclic
+  references in full. All `String` values are always quoted and escaped.
 
 ## Errors
 
 `toml.Error` is a tagged union with variants `.syntax(message, line, column)`,
 `.duplicate(message, line, column)` (a key or table given twice), and `.type(message)` (the
-document does not fit the class), with `E.message`, `E.line`, `E.column`, and `E.to_string()`
-getters:
+document does not fit the target type), with `E.message`, `E.line`, `E.column`, and
+`E.to_string()` getters:
 
 ```rust
 toml.decode(text) ! {
     println(E.message + " at line " + E.line + ", column " + E.column)
     return
 }
-// A string was not closed before the end of the line (line 2, column 1)
 ```
 
-## Not supported
+## Notes
 
-- A strict TOML 1.0 mode: the 1.1 additions (inline tables over several lines, `\e` and `\x`
-  escapes, times without seconds) are always accepted.
-- Floats too large for a 64-bit float, such as `1e400`, are an error rather than `inf`.
-- `decode` gives dates as strings, so `encode(decode(text))` writes them back quoted.
-- TOML has no null: `encode` leaves out a null key and writes a null inside an array as `""`.
+- Floats too large for a 64-bit IEEE-754 float, such as `1e400`, are rejected as syntax errors
+  rather than silently converted to `inf`.
+- TOML has no null type: `encode` omits null keys and writes nulls inside arrays as `""`. Use
+  lossless `toml.Value` / `encode_value` when nulls are not needed.
 
 ## Development
 
-`make test` runs the suite, `make example` runs the example, `make lint` checks the sources and
-`make docs` regenerates the API documentation.
+`make test` runs the suite, `make example` runs the example, `make lint` checks the sources
+with `--deny-warnings`, and `make docs` regenerates the API documentation.

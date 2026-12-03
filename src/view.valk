@@ -1,0 +1,537 @@
+use valk.json
+use valk.time
+
+// Flat-arena TOML document and zero-copy read-only `View`.
+
+value NODE_NONE (0)
+value NODE_TRUE (1)
+value NODE_FALSE (2)
+value NODE_INT (3)
+value NODE_FLOAT (4)
+value NODE_STRING_SLICE (5)
+value NODE_STRING_OWNED (6)
+value NODE_DATE (7)
+value NODE_TIME (8)
+value NODE_LOCAL_DATETIME (9)
+value NODE_OFFSET_DATETIME (10)
+value NODE_ARRAY (11)
+value NODE_TABLE (12)
+
+// Node ID 0 is the sentinel missing node; ID 1 is a shared dummy leaf used in validate-only mode;
+// ID 2 is the root table.
+value NODE_DUMMY_ID (1)
+value NODE_ROOT_ID (2)
+
+// Tables with at least this many entries build a hash index for O(1) lookup.
+value TABLE_INDEX_THRESHOLD (16)
+
+struct DocNode {
+    tag: u8
+    a: u32 (0)
+    b: u32 (0)
+    int_val: int (0)
+}
+
+struct DocEntry {
+    key: String
+    value_node: u32
+}
+
+class DocTable {
+    kind: Kind
+    entries: Array[DocEntry] (.{})
+    index: ?HashMap[String, uint] (null)
+
+    fn find(key: String) u32 {
+        let idx = this.index
+        if isset(idx) {
+            let pos = idx.get(key) ! return 0
+            return this.entries[pos].value_node
+        }
+        each this.entries as entry {
+            if entry.key == key : return entry.value_node
+        }
+        return 0
+    }
+
+    fn set(key: String, value_node: u32) {
+        let pos = this.entries.length
+        this.entries.append(DocEntry { key: key, value_node: value_node })
+        let idx = this.index
+        if isset(idx) {
+            idx.set(key, pos)
+        } else if this.entries.length >= TABLE_INDEX_THRESHOLD {
+            let map = HashMap[String, uint]{}
+            each this.entries as entry, i {
+                map.set(entry.key, i)
+            }
+            this.index = map
+        }
+    }
+}
+
+class DocArray {
+    is_table_array: bool
+    items: Array[u32] (.{})
+}
+
+struct DocTemporal {
+    temporal: ParsedTemporal
+    raw_start: u32 (0)
+    raw_len: u32 (0)
+    raw_owned: ?String (null)
+}
+
+class Doc {
+    source: String ("")
+    nodes: Array[DocNode] (.{})
+    tables: Array[DocTable] (.{})
+    arrays: Array[DocArray] (.{})
+    strings: ?Array[String] (null)
+    floats: ?Array[float] (null)
+    temporals: ?Array[DocTemporal] (null)
+
+    static fn create(source: String) Doc {
+        let doc = Doc { source: source }
+        // Node 0: missing sentinel
+        doc.nodes.append(DocNode { tag: NODE_NONE })
+        // Node 1: dummy leaf for validate-only mode
+        doc.nodes.append(DocNode { tag: NODE_TRUE })
+        // Node 2: root table (table id 0)
+        doc.new_table_node(Kind.header)
+        return doc
+    }
+
+    get root: View {
+        return View { doc: this, index: NODE_ROOT_ID }
+    }
+
+    fn new_table_node(kind: Kind) u32 {
+        let tbl_id = this.tables.length.to(u32)
+        this.tables.append(DocTable { kind: kind })
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: NODE_TABLE, a: tbl_id })
+        return node_id
+    }
+
+    fn new_array_node(is_table_array: bool) u32 {
+        let arr_id = this.arrays.length.to(u32)
+        this.arrays.append(DocArray { is_table_array: is_table_array })
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: NODE_ARRAY, a: arr_id })
+        return node_id
+    }
+
+    fn array_push(arr_id: u32, item_node: u32) {
+        this.arrays[arr_id.to(uint)].items.append(item_node)
+    }
+
+    fn table_find(tbl_id: u32, key: String) u32 {
+        return this.tables[tbl_id.to(uint)].find(key)
+    }
+
+    fn table_set(tbl_id: u32, key: String, value_node: u32) {
+        this.tables[tbl_id.to(uint)].set(key, value_node)
+    }
+
+    fn add_bool(val: bool) u32 {
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: val ? NODE_TRUE : NODE_FALSE })
+        return node_id
+    }
+
+    fn add_int(val: int) u32 {
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: NODE_INT, int_val: val })
+        return node_id
+    }
+
+    fn add_float(val: float) u32 {
+        let floats = this.floats ?? Array[float]{}
+        this.floats = floats
+        let idx = floats.length.to(u32)
+        floats.append(val)
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: NODE_FLOAT, a: idx })
+        return node_id
+    }
+
+    fn add_owned_string(text: String) u32 {
+        let strings = this.strings ?? Array[String]{}
+        this.strings = strings
+        let idx = strings.length.to(u32)
+        strings.append(text)
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: NODE_STRING_OWNED, a: idx })
+        return node_id
+    }
+
+    fn add_slice_range(start: u32, len: u32) u32 {
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: NODE_STRING_SLICE, a: start, b: len })
+        return node_id
+    }
+
+    fn add_temporal_slice(parsed: ParsedTemporal, start: u32, len: u32) u32 {
+        let temporals = this.temporals ?? Array[DocTemporal]{}
+        this.temporals = temporals
+        let idx = temporals.length.to(u32)
+        temporals.append(DocTemporal { temporal: parsed, raw_start: start, raw_len: len })
+        let tag: u8 = match parsed.kind : u8 {
+            TemporalKind.date => NODE_DATE
+            TemporalKind.time => NODE_TIME
+            TemporalKind.local_datetime => NODE_LOCAL_DATETIME
+            default => NODE_OFFSET_DATETIME
+        }
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: tag, a: idx })
+        return node_id
+    }
+
+    fn add_temporal_owned(parsed: ParsedTemporal, raw: String) u32 {
+        let temporals = this.temporals ?? Array[DocTemporal]{}
+        this.temporals = temporals
+        let idx = temporals.length.to(u32)
+        temporals.append(DocTemporal { temporal: parsed, raw_owned: raw })
+        let tag: u8 = match parsed.kind : u8 {
+            TemporalKind.date => NODE_DATE
+            TemporalKind.time => NODE_TIME
+            TemporalKind.local_datetime => NODE_LOCAL_DATETIME
+            default => NODE_OFFSET_DATETIME
+        }
+        let node_id = this.nodes.length.to(u32)
+        this.nodes.append(DocNode { tag: tag, a: idx })
+        return node_id
+    }
+
+    fn string_of(node: DocNode) String {
+        if node.tag == NODE_STRING_SLICE : return this.source.range(node.a.to(uint), node.b.to(uint))
+        if node.tag == NODE_STRING_OWNED {
+            let strings = this.strings ?! return ""
+            return strings[node.a.to(uint)]
+        }
+        return ""
+    }
+
+    fn float_of(node: DocNode) float {
+        let floats = this.floats ?! return 0.0
+        return floats[node.a.to(uint)]
+    }
+
+    fn temporal_of(node: DocNode) DocTemporal {
+        let temporals = this.temporals ?! return DocTemporal { temporal: ParsedTemporal {} }
+        return temporals[node.a.to(uint)]
+    }
+
+    fn temporal_raw_string(dt: DocTemporal) String {
+        let owned = dt.raw_owned
+        if isset(owned) : return owned
+        return this.source.range(dt.raw_start.to(uint), dt.raw_len.to(uint))
+    }
+
+    fn to_json_node(node_id: u32) json.Value {
+        let node = this.nodes[node_id.to(uint)]
+        if node.tag == NODE_STRING_SLICE || node.tag == NODE_STRING_OWNED {
+            return json.new_string(this.string_of(node))
+        }
+        if node.tag == NODE_INT : return json.new_int(node.int_val)
+        if node.tag == NODE_FLOAT : return json.new_float(this.float_of(node))
+        if node.tag == NODE_TRUE : return json.new_bool(true)
+        if node.tag == NODE_FALSE : return json.new_bool(false)
+        if node.tag == NODE_DATE || node.tag == NODE_TIME || node.tag == NODE_LOCAL_DATETIME || node.tag == NODE_OFFSET_DATETIME {
+            return json.new_string(this.temporal_raw_string(this.temporal_of(node)))
+        }
+        if node.tag == NODE_ARRAY {
+            let arr = this.arrays[node.a.to(uint)]
+            let out = Array[json.Value]{}
+            each arr.items as item_id {
+                out.append(this.to_json_node(item_id))
+            }
+            return json.new_array(out)
+        }
+        if node.tag == NODE_TABLE {
+            let tbl = this.tables[node.a.to(uint)]
+            let out = json.new_object()
+            each tbl.entries as entry {
+                out.set(entry.key, this.to_json_node(entry.value_node))
+            }
+            return out
+        }
+        return null
+    }
+
+    fn to_value_node(node_id: u32) Value {
+        let node = this.nodes[node_id.to(uint)]
+        if node.tag == NODE_STRING_SLICE || node.tag == NODE_STRING_OWNED {
+            return .string(this.string_of(node))
+        }
+        if node.tag == NODE_INT : return .int(node.int_val)
+        if node.tag == NODE_FLOAT : return .float(this.float_of(node))
+        if node.tag == NODE_TRUE : return .bool(true)
+        if node.tag == NODE_FALSE : return .bool(false)
+        if node.tag == NODE_DATE {
+            return .date(this.temporal_of(node).temporal.date)
+        }
+        if node.tag == NODE_TIME {
+            return .time(this.temporal_of(node).temporal.time)
+        }
+        if node.tag == NODE_LOCAL_DATETIME {
+            let t = this.temporal_of(node).temporal
+            return .local_datetime(LocalDateTime { date: t.date, time: t.time })
+        }
+        if node.tag == NODE_OFFSET_DATETIME {
+            let t = this.temporal_of(node).temporal
+            return .offset_datetime(OffsetDateTime {
+                date: t.date
+                time: t.time
+                offset_minutes: t.offset_minutes
+                is_utc: t.is_utc
+            })
+        }
+        if node.tag == NODE_ARRAY {
+            let arr = this.arrays[node.a.to(uint)]
+            let out = Array[Value]{}
+            each arr.items as item_id {
+                out.append(this.to_value_node(item_id))
+            }
+            return .array(out)
+        }
+        let tbl = this.tables[node.a.to(uint)]
+        let out = Map[Value]{}
+        each tbl.entries as entry {
+            out.set(entry.key, this.to_value_node(entry.value_node))
+        }
+        return .table(out)
+    }
+}
+
+/// A read-only zero-copy view into a parsed TOML document returned by `toml.read`.
+///
+/// Unescaped strings and keys from `String` inputs reference the original text without copying,
+/// and small tables avoid `HashMap` allocations. Missing keys or out-of-range array indices
+/// return a missing view (`is_missing == true`) so chained lookups like
+/// `view["server"]["port"].int` are always safe.
++ struct View {
+    - doc: Doc
+    - index: u32
+
+    fn node() DocNode $inline {
+        return this.doc.nodes[this.index.to(uint)]
+    }
+
+    + get is_missing: bool { return this.node().tag == NODE_NONE }
+    + get is_string: bool {
+        let tag = this.node().tag
+        return tag == NODE_STRING_SLICE || tag == NODE_STRING_OWNED
+    }
+    + get is_int: bool { return this.node().tag == NODE_INT }
+    + get is_float: bool { return this.node().tag == NODE_FLOAT }
+    + get is_number: bool {
+        let tag = this.node().tag
+        return tag == NODE_INT || tag == NODE_FLOAT
+    }
+    + get is_bool: bool {
+        let tag = this.node().tag
+        return tag == NODE_TRUE || tag == NODE_FALSE
+    }
+    + get is_date: bool { return this.node().tag == NODE_DATE }
+    + get is_time: bool { return this.node().tag == NODE_TIME }
+    + get is_local_datetime: bool { return this.node().tag == NODE_LOCAL_DATETIME }
+    + get is_offset_datetime: bool { return this.node().tag == NODE_OFFSET_DATETIME }
+    + get is_array: bool { return this.node().tag == NODE_ARRAY }
+    + get is_table: bool { return this.node().tag == NODE_TABLE }
+
+    /// Returns the table member named `key` or the array item at index `key`.
+    ///
+    /// Returns a missing view (`is_missing == true`) when absent or the kind does not match.
+    + fn get(key: uint | String) View $offset {
+        let n = this.node()
+        match key {
+            String as name => {
+                if n.tag != NODE_TABLE : return View { doc: this.doc, index: 0 }
+                return View { doc: this.doc, index: this.doc.table_find(n.a, name) }
+            }
+            uint as index => {
+                if n.tag != NODE_ARRAY : return View { doc: this.doc, index: 0 }
+                let arr = this.doc.arrays[n.a.to(uint)]
+                if index >= arr.items.length : return View { doc: this.doc, index: 0 }
+                return View { doc: this.doc, index: arr.items[index] }
+            }
+        }
+    }
+
+    /// Returns the table member named `key` or the array item at index `key`; throws `.missing` if absent.
+    + fn get_required(key: uint | String) View !LookupError {
+        let found = this.get(key)
+        if found.is_missing : throw .missing
+        return found
+    }
+
+    /// Looks up item `index` in an array; throws `.missing` if out of bounds or not an array.
+    + fn at(index: uint) View !LookupError {
+        let n = this.node()
+        if n.tag != NODE_ARRAY : throw .missing
+        let arr = this.doc.arrays[n.a.to(uint)]
+        if index >= arr.items.length : throw .missing
+        return View { doc: this.doc, index: arr.items[index] }
+    }
+
+    /// Returns whether this view is a table containing `key`.
+    + fn has(key: String) bool {
+        let n = this.node()
+        if n.tag != NODE_TABLE : return false
+        return this.doc.table_find(n.a, key) != 0
+    }
+
+    /// Returns the keys of a table in insertion order, or an empty array if not a table.
+    + fn keys() Array[String] {
+        let out = Array[String]{}
+        let n = this.node()
+        if n.tag != NODE_TABLE : return out
+        let tbl = this.doc.tables[n.a.to(uint)]
+        each tbl.entries as entry {
+            out.append(entry.key)
+        }
+        return out
+    }
+
+    /// Returns the number of entries in a table, items in an array, bytes in a string, or `0`.
+    + get length: uint {
+        let n = this.node()
+        if n.tag == NODE_TABLE : return this.doc.tables[n.a.to(uint)].entries.length
+        if n.tag == NODE_ARRAY : return this.doc.arrays[n.a.to(uint)].items.length
+        if n.tag == NODE_STRING_SLICE : return n.b.to(uint)
+        if n.tag == NODE_STRING_OWNED : return this.doc.string_of(n).bytes
+        return 0
+    }
+
+    /// Returns the string value (or raw text for dates/times), or `""` if not a string/date/time.
+    + get string: String {
+        let n = this.node()
+        if n.tag == NODE_STRING_SLICE || n.tag == NODE_STRING_OWNED : return this.doc.string_of(n)
+        if n.tag == NODE_DATE || n.tag == NODE_TIME || n.tag == NODE_LOCAL_DATETIME || n.tag == NODE_OFFSET_DATETIME {
+            return this.doc.temporal_raw_string(this.doc.temporal_of(n))
+        }
+        return ""
+    }
+
+    /// Returns the string held; throws `.missing` when not a string.
+    + fn string_value() String !LookupError {
+        let n = this.node()
+        if n.tag != NODE_STRING_SLICE && n.tag != NODE_STRING_OWNED : throw .missing
+        return this.doc.string_of(n)
+    }
+
+    /// Returns the integer held, or `0` when not an integer.
+    + get int: int {
+        let n = this.node()
+        if n.tag == NODE_INT : return n.int_val
+        return 0
+    }
+
+    /// Returns the integer held; throws `.missing` when not an integer.
+    + fn int_value() int !LookupError {
+        let n = this.node()
+        if n.tag != NODE_INT : throw .missing
+        return n.int_val
+    }
+
+    /// Returns the number held as a `float` (converting integers), or `0.0` when not a number.
+    + get float: float {
+        let n = this.node()
+        if n.tag == NODE_FLOAT : return this.doc.float_of(n)
+        if n.tag == NODE_INT : return n.int_val.to(float)
+        return 0.0
+    }
+
+    /// Returns the number held as a `float`; throws `.missing` when not a number.
+    + fn float_value() float !LookupError {
+        let n = this.node()
+        if n.tag == NODE_FLOAT : return this.doc.float_of(n)
+        if n.tag == NODE_INT : return n.int_val.to(float)
+        throw .missing
+    }
+
+    /// Returns the boolean held, or `false` when not a boolean.
+    + get bool: bool {
+        return this.node().tag == NODE_TRUE
+    }
+
+    /// Returns the boolean held; throws `.missing` when not a boolean.
+    + fn bool_value() bool !LookupError {
+        let n = this.node()
+        if n.tag == NODE_TRUE : return true
+        if n.tag == NODE_FALSE : return false
+        throw .missing
+    }
+
+    /// Returns the TOML local `Date`; throws `.missing` when not a local date.
+    + fn date_value() Date !LookupError {
+        let n = this.node()
+        if n.tag != NODE_DATE : throw .missing
+        return this.doc.temporal_of(n).temporal.date
+    }
+
+    /// Returns the TOML local `Time`; throws `.missing` when not a local time.
+    + fn time_value() Time !LookupError {
+        let n = this.node()
+        if n.tag != NODE_TIME : throw .missing
+        return this.doc.temporal_of(n).temporal.time
+    }
+
+    /// Returns the TOML `LocalDateTime`; throws `.missing` when not a local date-time.
+    + fn local_datetime_value() LocalDateTime !LookupError {
+        let n = this.node()
+        if n.tag != NODE_LOCAL_DATETIME : throw .missing
+        let t = this.doc.temporal_of(n).temporal
+        return LocalDateTime { date: t.date, time: t.time }
+    }
+
+    /// Returns the TOML `OffsetDateTime`; throws `.missing` when not an offset date-time.
+    + fn offset_datetime_value() OffsetDateTime !LookupError {
+        let n = this.node()
+        if n.tag != NODE_OFFSET_DATETIME : throw .missing
+        let t = this.doc.temporal_of(n).temporal
+        return OffsetDateTime {
+            date: t.date
+            time: t.time
+            offset_minutes: t.offset_minutes
+            is_utc: t.is_utc
+        }
+    }
+
+    /// Converts a TOML `Date`, `LocalDateTime`, or `OffsetDateTime` view to a UTC `time.DateTime`.
+    + fn datetime_value() time.DateTime !Error {
+        let n = this.node()
+        if n.tag == NODE_DATE : return this.doc.temporal_of(n).temporal.date.to_datetime() !>
+        if n.tag == NODE_LOCAL_DATETIME {
+            let t = this.doc.temporal_of(n).temporal
+            return (LocalDateTime { date: t.date, time: t.time }).to_datetime() !>
+        }
+        if n.tag == NODE_OFFSET_DATETIME {
+            let t = this.doc.temporal_of(n).temporal
+            return (OffsetDateTime {
+                date: t.date
+                time: t.time
+                offset_minutes: t.offset_minutes
+                is_utc: t.is_utc
+            }).to_datetime() !>
+        }
+        throw .type("Expected a TOML date or date-time")
+    }
+
+    /// Materializes this view as a `json.Value` (dates and times become their original text).
+    + fn to_json() json.Value {
+        return this.doc.to_json_node(this.index)
+    }
+
+    /// Materializes this view as a lossless `toml.Value`.
+    + fn to_value() Value {
+        return this.doc.to_value_node(this.index)
+    }
+
+    /// Decodes this view directly into `T` without creating an intermediate `json.Value`.
+    + fn to_type[T](deny_unknown_fields: bool (false)) T !Error {
+        return view_to[T](this, "", deny_unknown_fields) !>
+    }
+}

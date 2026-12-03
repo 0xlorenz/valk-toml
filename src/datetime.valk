@@ -1,0 +1,466 @@
+use valk.time
+
+- type ByteView (local &[u8])
+
+/// A TOML local date (`YYYY-MM-DD`) without a time of day or timezone offset.
++ struct Date {
+    + year: u16
+    + month: u8
+    + day: u8
+
+    /// Creates a validated TOML local date.
+    + static fn new(year: uint, month: uint, day: uint) Date !Error {
+        if year > 9999 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+            throw .type("Invalid TOML date")
+        }
+        return Date { year: year.to(u16), month: month.to(u8), day: day.to(u8) }
+    }
+
+    /// Parses a TOML local date (`YYYY-MM-DD`).
+    + static fn parse(text: String | local &[u8]) Date !Error {
+        match text {
+            String as s => return parse_date_bytes(s.view(0, s.bytes)) !>
+            ByteView as b => return parse_date_bytes(b) !>
+        }
+    }
+
+    /// Converts this date to midnight UTC as a `time.DateTime`.
+    + fn to_datetime() time.DateTime !Error {
+        return time.DateTime.new(this.year.to(int), this.month.to(uint), this.day.to(uint)) ! throw .type("Date is outside the range of time.DateTime")
+    }
+
+    + fn equals(other: Date) bool $eq {
+        return this.year == other.year && this.month == other.month && this.day == other.day
+    }
+
+    + fn to_string() String $auto {
+        let out = ByteBuffer.new(16)
+        this.write_to(out)
+        return out.into_string()
+    }
+
+    fn write_to(out: ByteBuffer) {
+        write_padded(out, this.year.to(uint), 4)
+        out.write_byte('-')
+        write_padded(out, this.month.to(uint), 2)
+        out.write_byte('-')
+        write_padded(out, this.day.to(uint), 2)
+    }
+}
+
+/// A TOML local time of day (`HH:MM:SS[.fffffffff]`) without a date or timezone offset.
+///
+/// Supports leap seconds (`second == 60`) and nanosecond fractional precision.
++ struct Time {
+    + hour: u8
+    + minute: u8
+    + second: u8 (0)
+    + nanosecond: u32 (0)
+
+    /// Creates a validated TOML local time.
+    + static fn new(hour: uint, minute: uint, second: uint (0), nanosecond: uint (0)) Time !Error {
+        if hour > 23 || minute > 59 || second > 60 || nanosecond >= 1_000_000_000 {
+            throw .type("Invalid TOML time")
+        }
+        return Time {
+            hour: hour.to(u8)
+            minute: minute.to(u8)
+            second: second.to(u8)
+            nanosecond: nanosecond.to(u32)
+        }
+    }
+
+    /// Parses a TOML local time (`HH:MM`, `HH:MM:SS`, or `HH:MM:SS.fff`).
+    ///
+    /// When `strict_v1_0` is `true`, seconds are required.
+    + static fn parse(text: String | local &[u8], strict_v1_0: bool (false)) Time !Error {
+        match text {
+            String as s => return parse_time_bytes(s.view(0, s.bytes), strict_v1_0) !>
+            ByteView as b => return parse_time_bytes(b, strict_v1_0) !>
+        }
+    }
+
+    + fn equals(other: Time) bool $eq {
+        return this.hour == other.hour && this.minute == other.minute && this.second == other.second && this.nanosecond == other.nanosecond
+    }
+
+    + fn to_string() String $auto {
+        let out = ByteBuffer.new(20)
+        this.write_to(out)
+        return out.into_string()
+    }
+
+    fn write_to(out: ByteBuffer) {
+        write_padded(out, this.hour.to(uint), 2)
+        out.write_byte(':')
+        write_padded(out, this.minute.to(uint), 2)
+        out.write_byte(':')
+        write_padded(out, this.second.to(uint), 2)
+        if this.nanosecond > 0 {
+            out.write_byte('.')
+            let digits = [u8]{ 0 x 9 }
+            let n = this.nanosecond.to(uint)
+            let i: uint = 9
+            while i > 0 {
+                i--
+                digits[i] = ('0'.to(uint) + (n % 10)).to(u8)
+                n /= 10
+            }
+            let len: uint = 9
+            while len > 1 && digits[len - 1] == '0' : len--
+            let j: uint = 0
+            while j < len : out.write_byte(digits[j++])
+        }
+    }
+}
+
+/// A TOML local date-time (`YYYY-MM-DDTHH:MM:SS[.fff]`) without a timezone offset.
++ struct LocalDateTime {
+    + date: Date
+    + time: Time
+
+    /// Creates a validated TOML local date-time.
+    + static fn new(year: uint, month: uint, day: uint, hour: uint, minute: uint, second: uint (0), nanosecond: uint (0)) LocalDateTime !Error {
+        let date = Date.new(year, month, day) !>
+        let t = Time.new(hour, minute, second, nanosecond) !>
+        return LocalDateTime { date: date, time: t }
+    }
+
+    /// Parses a TOML local date-time.
+    ///
+    /// When `strict_v1_0` is `true`, seconds are required.
+    + static fn parse(text: String | local &[u8], strict_v1_0: bool (false)) LocalDateTime !Error {
+        match text {
+            String as s => return parse_local_datetime_bytes(s.view(0, s.bytes), strict_v1_0) !>
+            ByteView as b => return parse_local_datetime_bytes(b, strict_v1_0) !>
+        }
+    }
+
+    /// Converts this local date-time to a UTC `time.DateTime`.
+    ///
+    /// Because `time.DateTime` does not represent leap seconds, `second == 60` is clamped to `59`.
+    + fn to_datetime() time.DateTime !Error {
+        let sec: uint = this.time.second > 59 ? 59 : this.time.second.to(uint)
+        let us: uint = (this.time.nanosecond / 1000).to(uint)
+        return time.DateTime.new(this.date.year.to(int), this.date.month.to(uint), this.date.day.to(uint), this.time.hour.to(uint), this.time.minute.to(uint), sec, us) ! throw .type("DateTime is outside the range of time.DateTime")
+    }
+
+    + fn equals(other: LocalDateTime) bool $eq {
+        return this.date == other.date && this.time == other.time
+    }
+
+    + fn to_string() String $auto {
+        let out = ByteBuffer.new(32)
+        this.write_to(out)
+        return out.into_string()
+    }
+
+    fn write_to(out: ByteBuffer) {
+        this.date.write_to(out)
+        out.write_byte('T')
+        this.time.write_to(out)
+    }
+}
+
+/// A TOML offset date-time (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`).
++ struct OffsetDateTime {
+    + date: Date
+    + time: Time
+    /// Offset from UTC in minutes (`-1439..1439`).
+    + offset_minutes: i16 (0)
+    /// Whether the offset is written as `Z` (when `offset_minutes == 0`) rather than `+00:00`.
+    + is_utc: bool (true)
+
+    /// Creates a validated TOML offset date-time.
+    + static fn new(year: uint, month: uint, day: uint, hour: uint, minute: uint, second: uint (0), nanosecond: uint (0), offset_minutes: int (0), is_utc: bool (true)) OffsetDateTime !Error {
+        if offset_minutes < -1439 || offset_minutes > 1439 {
+            throw .type("Invalid TOML timezone offset")
+        }
+        let date = Date.new(year, month, day) !>
+        let t = Time.new(hour, minute, second, nanosecond) !>
+        return OffsetDateTime {
+            date: date
+            time: t
+            offset_minutes: offset_minutes.to(i16)
+            is_utc: is_utc && offset_minutes == 0
+        }
+    }
+
+    /// Creates a UTC `OffsetDateTime` from a `time.DateTime`.
+    + static fn from_datetime(dt: time.DateTime) OffsetDateTime {
+        return OffsetDateTime {
+            date: Date { year: dt.year().to(u16), month: dt.month().to(u8), day: dt.day().to(u8) }
+            time: Time {
+                hour: dt.hour().to(u8)
+                minute: dt.minute().to(u8)
+                second: dt.second().to(u8)
+                nanosecond: (dt.microsecond() * 1000).to(u32)
+            }
+            offset_minutes: 0
+            is_utc: true
+        }
+    }
+
+    /// Parses a TOML offset date-time.
+    ///
+    /// When `strict_v1_0` is `true`, seconds are required.
+    + static fn parse(text: String | local &[u8], strict_v1_0: bool (false)) OffsetDateTime !Error {
+        match text {
+            String as s => return parse_offset_datetime_bytes(s.view(0, s.bytes), strict_v1_0) !>
+            ByteView as b => return parse_offset_datetime_bytes(b, strict_v1_0) !>
+        }
+    }
+
+    /// Converts this offset date-time to a UTC `time.DateTime`.
+    ///
+    /// Because `time.DateTime` does not represent leap seconds, `second == 60` is clamped to `59`.
+    + fn to_datetime() time.DateTime !Error {
+        let sec: uint = this.time.second > 59 ? 59 : this.time.second.to(uint)
+        let us: uint = (this.time.nanosecond / 1000).to(uint)
+        let local = time.DateTime.new(this.date.year.to(int), this.date.month.to(uint), this.date.day.to(uint), this.time.hour.to(uint), this.time.minute.to(uint), sec, us) ! throw .type("DateTime is outside the range of time.DateTime")
+        let off = this.offset_minutes.to(int)
+        if off == 0 : return local
+        return local.add_minutes(0 - off) ! throw .type("DateTime is outside the range of time.DateTime")
+    }
+
+    + fn equals(other: OffsetDateTime) bool $eq {
+        return this.date == other.date && this.time == other.time && this.offset_minutes == other.offset_minutes && this.is_utc == other.is_utc
+    }
+
+    + fn to_string() String $auto {
+        let out = ByteBuffer.new(36)
+        this.write_to(out)
+        return out.into_string()
+    }
+
+    fn write_to(out: ByteBuffer) {
+        this.date.write_to(out)
+        out.write_byte('T')
+        this.time.write_to(out)
+        if this.is_utc && this.offset_minutes == 0 {
+            out.write_byte('Z')
+            return
+        }
+        let off = this.offset_minutes.to(int)
+        if off < 0 {
+            out.write_byte('-')
+            off = 0 - off
+        } else {
+            out.write_byte('+')
+        }
+        write_padded(out, (off / 60).to(uint), 2)
+        out.write_byte(':')
+        write_padded(out, (off % 60).to(uint), 2)
+    }
+}
+
+fn write_padded(out: ByteBuffer, value: uint, width: uint) {
+    let digits = [u8]{ 0 x 8 }
+    let n = value
+    let i = width
+    while i > 0 {
+        i--
+        digits[i] = ('0'.to(uint) + (n % 10)).to(u8)
+        n /= 10
+    }
+    let j: uint = 0
+    while j < width : out.write_byte(digits[j++])
+}
+
+fn days_in_month(year: uint, month: uint) uint {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return leap ? 29 : 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 : return 30
+    return 31
+}
+
+// Reads exactly `count` ASCII decimal digits from `bytes` starting at `at`.
+fn read_digits_bytes(bytes: local &[u8], at: uint, count: uint) ?uint {
+    if count > bytes.length || at > bytes.length - count : return null
+    let value: uint = 0
+    let i: uint = 0
+    while i < count {
+        let ch = bytes[at + i]
+        if ch < '0' || ch > '9' : return null
+        value = value * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return value
+}
+
+fn parse_date_part(bytes: local &[u8], at: uint) ?Date {
+    if at + 10 > bytes.length || bytes[at + 4] != '-' || bytes[at + 7] != '-' : return null
+    let year = read_digits_bytes(bytes, at, 4) ?! return null
+    let month = read_digits_bytes(bytes, at + 5, 2) ?! return null
+    let day = read_digits_bytes(bytes, at + 8, 2) ?! return null
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) : return null
+    return Date { year: year.to(u16), month: month.to(u8), day: day.to(u8) }
+}
+
+struct ParsedTime {
+    time: Time
+    end: uint
+}
+
+// Parses a time part starting at `at`, returning `ParsedTime` or null.
+fn parse_time_part(bytes: local &[u8], at: uint, strict_v1_0: bool) ?ParsedTime {
+    if at + 5 > bytes.length || bytes[at + 2] != ':' : return null
+    let hour = read_digits_bytes(bytes, at, 2) ?! return null
+    let minute = read_digits_bytes(bytes, at + 3, 2) ?! return null
+    if hour > 23 || minute > 59 : return null
+    let i = at + 5
+    let second: uint = 0
+    let nanosecond: uint = 0
+    if i < bytes.length && bytes[i] == ':' {
+        second = read_digits_bytes(bytes, i + 1, 2) ?! return null
+        if second > 60 : return null
+        i += 3
+        if i < bytes.length && bytes[i] == '.' {
+            i++
+            let from = i
+            let digits: uint = 0
+            while i < bytes.length && bytes[i] >= '0' && bytes[i] <= '9' {
+                if digits < 9 {
+                    nanosecond = nanosecond * 10 + (bytes[i] - '0').to(uint)
+                    digits++
+                }
+                i++
+            }
+            if i == from : return null
+            while digits < 9 {
+                nanosecond *= 10
+                digits++
+            }
+        }
+    } else if strict_v1_0 {
+        return null
+    }
+    return ParsedTime {
+        time: Time {
+            hour: hour.to(u8)
+            minute: minute.to(u8)
+            second: second.to(u8)
+            nanosecond: nanosecond.to(u32)
+        }
+        end: i
+    }
+}
+
+fn parse_date_bytes(bytes: local &[u8]) Date !Error {
+    if bytes.length != 10 : throw .type("Invalid TOML date")
+    return parse_date_part(bytes, 0) ?! throw .type("Invalid TOML date")
+}
+
+fn parse_time_bytes(bytes: local &[u8], strict_v1_0: bool) Time !Error {
+    let parsed = parse_time_part(bytes, 0, strict_v1_0) ?! throw .type("Invalid TOML time")
+    if parsed.end != bytes.length : throw .type("Invalid TOML time")
+    return parsed.time
+}
+
+fn parse_local_datetime_bytes(bytes: local &[u8], strict_v1_0: bool) LocalDateTime !Error {
+    if bytes.length < 16 : throw .type("Invalid TOML local date-time")
+    let date = parse_date_part(bytes, 0) ?! throw .type("Invalid TOML local date-time")
+    let sep = bytes[10]
+    if sep != 'T' && sep != 't' && sep != ' ' : throw .type("Invalid TOML local date-time")
+    let parsed = parse_time_part(bytes, 11, strict_v1_0) ?! throw .type("Invalid TOML local date-time")
+    if parsed.end != bytes.length : throw .type("Invalid TOML local date-time")
+    return LocalDateTime { date: date, time: parsed.time }
+}
+
+fn parse_offset_datetime_bytes(bytes: local &[u8], strict_v1_0: bool) OffsetDateTime !Error {
+    if bytes.length < 17 : throw .type("Invalid TOML offset date-time")
+    let date = parse_date_part(bytes, 0) ?! throw .type("Invalid TOML offset date-time")
+    let sep = bytes[10]
+    if sep != 'T' && sep != 't' && sep != ' ' : throw .type("Invalid TOML offset date-time")
+    let parsed = parse_time_part(bytes, 11, strict_v1_0) ?! throw .type("Invalid TOML offset date-time")
+    let i = parsed.end
+    if i >= bytes.length : throw .type("Invalid TOML offset date-time")
+    if bytes[i] == 'Z' || bytes[i] == 'z' {
+        if i + 1 != bytes.length : throw .type("Invalid TOML offset date-time")
+        return OffsetDateTime { date: date, time: parsed.time, offset_minutes: 0, is_utc: true }
+    }
+    if bytes[i] != '+' && bytes[i] != '-' : throw .type("Invalid TOML offset date-time")
+    if i + 6 != bytes.length || bytes[i + 3] != ':' : throw .type("Invalid TOML offset date-time")
+    let hours = read_digits_bytes(bytes, i + 1, 2) ?! throw .type("Invalid TOML offset date-time")
+    let minutes = read_digits_bytes(bytes, i + 4, 2) ?! throw .type("Invalid TOML offset date-time")
+    if hours > 23 || minutes > 59 : throw .type("Invalid TOML offset date-time")
+    let offset = (hours * 60 + minutes).to(int)
+    if bytes[i] == '-' : offset = 0 - offset
+    return OffsetDateTime { date: date, time: parsed.time, offset_minutes: offset.to(i16), is_utc: false }
+}
+
+// Classifies a validated TOML date/time token.
+enum TemporalKind {
+    none
+    date
+    time
+    local_datetime
+    offset_datetime
+}
+
+struct ParsedTemporal {
+    kind: TemporalKind (TemporalKind.none)
+    date: Date (Date { year: 0, month: 1, day: 1 })
+    time: Time (Time { hour: 0, minute: 0, second: 0, nanosecond: 0 })
+    offset_minutes: i16 (0)
+    is_utc: bool (true)
+}
+
+fn parse_temporal_bytes(bytes: local &[u8], strict_v1_0: bool) ParsedTemporal {
+    // Local time: starts with HH:MM
+    if bytes.length >= 5 && bytes[2] == ':' {
+        let t = parse_time_part(bytes, 0, strict_v1_0) ?! return ParsedTemporal {}
+        if t.end != bytes.length : return ParsedTemporal {}
+        return ParsedTemporal { kind: TemporalKind.time, time: t.time }
+    }
+    // Date, LocalDateTime, or OffsetDateTime
+    let d = parse_date_part(bytes, 0) ?! return ParsedTemporal {}
+    if bytes.length == 10 {
+        return ParsedTemporal { kind: TemporalKind.date, date: d }
+    }
+    let sep = bytes[10]
+    if sep != 'T' && sep != 't' && sep != ' ' : return ParsedTemporal {}
+    let t = parse_time_part(bytes, 11, strict_v1_0) ?! return ParsedTemporal {}
+    let i = t.end
+    if i == bytes.length {
+        return ParsedTemporal { kind: TemporalKind.local_datetime, date: d, time: t.time }
+    }
+    if bytes[i] == 'Z' || bytes[i] == 'z' {
+        if i + 1 != bytes.length : return ParsedTemporal {}
+        return ParsedTemporal { kind: TemporalKind.offset_datetime, date: d, time: t.time, offset_minutes: 0, is_utc: true }
+    }
+    if bytes[i] != '+' && bytes[i] != '-' : return ParsedTemporal {}
+    if i + 6 != bytes.length || bytes[i + 3] != ':' : return ParsedTemporal {}
+    let hours = read_digits_bytes(bytes, i + 1, 2) ?! return ParsedTemporal {}
+    let minutes = read_digits_bytes(bytes, i + 4, 2) ?! return ParsedTemporal {}
+    if hours > 23 || minutes > 59 : return ParsedTemporal {}
+    let offset = (hours * 60 + minutes).to(int)
+    if bytes[i] == '-' : offset = 0 - offset
+    return ParsedTemporal {
+        kind: TemporalKind.offset_datetime
+        date: d
+        time: t.time
+        offset_minutes: offset.to(i16)
+        is_utc: false
+    }
+}
+
+// Parses a TOML date or date-time string into a UTC `time.DateTime`.
+// Used for `DateTime` conversion and validated offset/leap-second handling.
+fn parse_datetime(text: String) ?time.DateTime {
+    let bytes = text.view(0, text.bytes)
+    let parsed = parse_temporal_bytes(bytes, false)
+    match parsed.kind {
+        TemporalKind.date => return parsed.date.to_datetime() !? null
+        TemporalKind.local_datetime => return (LocalDateTime { date: parsed.date, time: parsed.time }).to_datetime() !? null
+        TemporalKind.offset_datetime => return (OffsetDateTime {
+            date: parsed.date
+            time: parsed.time
+            offset_minutes: parsed.offset_minutes
+            is_utc: parsed.is_utc
+        }).to_datetime() !? null
+        default => return null
+    }
+}

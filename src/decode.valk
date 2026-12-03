@@ -1,21 +1,30 @@
 use valk.json
+use valk.io
+use valk.fs
 
-/// Reads TOML and returns it as a `json.Value`, so everything that works with JSON works with it.
-///
-/// Dates and times come through as the text they were written as; TOML has types for them and
-/// JSON does not. `decode_to` reads them into `time.DateTime` fields.
-///
-/// ```valk
-/// let config = toml.decode(fs.read("config.toml") !!) ! panic("%{E.message}")
-/// println(config["server"]["port"].int)
-/// ```
-+ fn decode(text: String) json.Value !Error {
-    let r = Reader { text: text }
-    check_utf8(r) !>
-    let root = json.new_object()
-    r.kinds.set(node_id(root), Kind.header)
-    // The table the keys that follow are written into
-    let current = root
+- type DecodeBytes (local &[u8])
+
+// Core parsing loop shared by `decode`, `decode_to`, `parse`, `read`, and `validate`.
+fn parse_doc[S](source: S, length: uint, max_depth: uint, max_bytes: uint, max_entries: uint, strict_v1_0: bool, validate_only: bool) Doc !Error {
+    if max_bytes > 0 && length > max_bytes {
+        throw .syntax("TOML input exceeds the maximum byte length of " + max_bytes, 1, 1)
+    }
+    let r = Reader[S] {
+        source: source
+        length: length
+        max_depth: clamp_depth(max_depth)
+        max_entries: max_entries
+        strict_v1_0: strict_v1_0
+        validate_only: validate_only
+    }
+    #if S.$is_type_of(String)
+    let doc = Doc.create(source)
+    #else
+    let doc = Doc.create("")
+    #end
+    let root_table: u32 = 0
+    let current_table: u32 = 0
+    let current_depth: uint = 0
 
     while true {
         r.skip_space_and_lines() !>
@@ -23,34 +32,69 @@ use valk.json
 
         if r.peek() == '[' {
             let is_array = r.peek_at(1) == '['
-            let path = read_table_header(r, is_array) !>
+            let path = r.read_table_header(is_array) !>
             r.end_of_line() !>
-            if is_array : current = open_array_table(r, root, path) !>
-            else : current = open_table(r, root, path) !>
+            if is_array : current_table = r.open_array_table(doc, root_table, path) !>
+            else : current_table = r.open_table(doc, root_table, path) !>
+            current_depth = path.length
+            r.depth = current_depth
             continue
         }
 
-        let key = read_key_path(r) !>
+        let key = r.read_key_path() !>
         r.skip_spaces()
         if r.next() != '=' : r.fail("Expected '=' after a key")
         r.skip_spaces()
-        let value = read_value(r) !>
+        // Account for dotted-key nesting while parsing the value itself
+        let dotted_extra = key.length > 1 ? key.length - 1 : 0
+        r.depth = current_depth + dotted_extra
+        if dotted_extra > 0 : r.check_depth(r.depth) !>
+        let value_node = r.read_value(doc) !>
+        r.depth = current_depth
         r.end_of_line() !>
-        set_key(r, current, key, value) !>
+        r.set_key(doc, current_table, current_depth, key, value_node) !>
     }
-    let document: json.Value = root
-    return document
+    return doc
 }
 
-/// Reads TOML into a class or struct of your own.
+fn parse_input(text: String | local &[u8], max_depth: uint, max_bytes: uint, max_entries: uint, strict_v1_0: bool, validate_only: bool) Doc !Error {
+    match text {
+        String as s => return parse_doc[String](s, s.bytes, max_depth, max_bytes, max_entries, strict_v1_0, validate_only) !>
+        DecodeBytes as b => return parse_doc[DecodeBytes](b, b.length, max_depth, max_bytes, max_entries, strict_v1_0, validate_only) !>
+    }
+}
+
+/// Reads TOML and returns it as a `json.Value`, so everything that works with JSON works with it.
+///
+/// Accepts either a `String` or a borrowed `local &[u8]` (such as a `ByteBuffer` or byte slice).
+/// Dates and times come through as the text they were written as; TOML has types for them and
+/// JSON does not. Use `parse` for lossless TOML dates/times, `read` for a zero-copy `View`, or
+/// `decode_to` to read directly into classes/structs with `time.DateTime`, `toml.Date`,
+/// `toml.Time`, `toml.LocalDateTime`, or `toml.OffsetDateTime` fields.
+///
+/// Enforces safety limits: `max_depth` (default `256`, capped at `512`), `max_bytes`
+/// (default 64 MiB; `0` disables), and `max_entries` (default `1_000_000`; `0` disables).
+/// Set `strict_v1_0` to `true` to reject TOML 1.1-only syntax.
+///
+/// ```valk
+/// let config = toml.decode(fs.read("config.toml") !!) ! panic("%{E.message}")
+/// println(config["server"]["port"].int)
+/// ```
++ fn decode(text: String | local &[u8], max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) json.Value !Error {
+    let doc = parse_input(text, max_depth, max_bytes, max_entries, strict_v1_0, false) !>
+    return doc.root.to_json()
+}
+
+/// Reads TOML directly into a class, struct, or value of type `T`.
+///
+/// Accepts either a `String` or a borrowed `local &[u8]` and decodes directly from the compact
+/// parsed document without building an intermediate `json.Value` tree.
 ///
 /// Every field must be in the text, unless it is nullable or has a default. Field tags control
 /// decoding: `$tag(toml: "name")` (or `` `toml: "name"` ``) matches a renamed key,
 /// `$tag(toml: "-")` skips a field (using its default value), and `$tag(omitempty)` allows
-/// missing values when the field has a default. A value that does not fit throws `.type`, and
-/// its message names the key, such as `'server.port' is missing`; `line` and `column` are only
-/// set for syntax errors. A `time.DateTime` field takes a date, or a date and time, converted
-/// to UTC.
+/// missing values when the field has a default. Set `deny_unknown_fields` to `true` to reject
+/// unrecognized keys in config tables, and `strict_v1_0` to `true` for TOML 1.0 compatibility.
 ///
 /// ```valk
 /// class Settings {
@@ -60,99 +104,108 @@ use valk.json
 ///
 /// let settings = toml.decode_to[Settings](text) ! panic("%{E.message}")
 /// ```
-+ fn decode_to[T](text: String) T !Error {
-    let document = decode(text) !>
-    return value_to[T](document, "") !>
++ fn decode_to[T](text: String | local &[u8], max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), deny_unknown_fields: bool (false), strict_v1_0: bool (false)) T !Error {
+    let doc = parse_input(text, max_depth, max_bytes, max_entries, strict_v1_0, false) !>
+    return view_to[T](doc.root, "", deny_unknown_fields) !>
 }
 
-// `[a.b]` or `[[a.b]]`
-fn read_table_header(r: Reader, is_array: bool) Array[String] !Error {
-    r.next() // `[`
-    if is_array : r.next()
-    r.skip_spaces()
-    let path = read_key_path(r) !>
-    r.skip_spaces()
-    if r.next() != ']' : r.fail("Expected ']' after a table name")
-    if is_array && r.next() != ']' : r.fail("Expected ']]' after the name of an array table")
-    return path
+/// Parses TOML into a lossless `toml.Value` preserving native `Date`, `Time`, `LocalDateTime`,
+/// and `OffsetDateTime` values alongside strings, numbers, booleans, arrays, and tables.
++ fn parse(text: String | local &[u8], max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) Value !Error {
+    let doc = parse_input(text, max_depth, max_bytes, max_entries, strict_v1_0, false) !>
+    return doc.root.to_value()
 }
 
-// `a`, `a.b`, `"a b".c`
-fn read_key_path(r: Reader) Array[String] !Error {
-    let path = Array[String]{}
+/// Parses TOML into a compact, read-only, zero-copy `View`.
+///
+/// Avoids `json.Value` boxing and `HashMap` allocations for small tables, and keeps unescaped
+/// strings from `String` inputs as zero-copy slices.
++ fn read(text: String | local &[u8], max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) View !Error {
+    let doc = parse_input(text, max_depth, max_bytes, max_entries, strict_v1_0, false) !>
+    return doc.root
+}
+
+/// Validates that `text` is well-formed TOML (UTF-8, syntax, duplicate keys/tables, and limits)
+/// without allocating a full value tree.
++ fn validate(text: String | local &[u8], max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) !Error {
+    parse_input(text, max_depth, max_bytes, max_entries, strict_v1_0, true) !>
+}
+
+// Reads from an `io.Reader` into a `ByteBuffer` without ever exceeding `max_bytes` bytes in memory.
+fn read_bounded_reader(reader: io.Reader, max_bytes: uint) ByteBuffer !ReadError {
+    let out = ByteBuffer.new(4096)
+    let chunk = [u8]{ 0 x 16384 }
     while true {
-        r.skip_spaces()
-        let ch = r.peek()
-        if ch == '"' || ch == '\'' {
-            if r.starts_with("\"\"\"") || r.starts_with("'''") : r.fail("A key cannot be a multi-line string")
-            path.append(read_string(r) !>)
-        } else {
-            let out = ByteBuffer.new(16)
-            while !r.done() {
-                let c = r.peek()
-                if is_bare_key_byte(c) {
-                    out.write_byte(r.next())
-                    continue
+        let want: uint = chunk.length
+        if max_bytes > 0 {
+            if out.length >= max_bytes {
+                // Probe for 1 more byte to detect overflow without reading unbounded data
+                let one = [u8]{ 0 x 1 }
+                let extra = reader.read(one) ! {
+                    if E == .closed : break
+                    throw .io(E)
+                }
+                if extra > 0 {
+                    throw .toml(.syntax("TOML input exceeds the maximum byte length of " + max_bytes, 1, 1))
                 }
                 break
             }
-            if out.length == 0 : r.fail("Expected a key")
-            path.append(out.to_string())
+            let remaining = max_bytes - out.length
+            if remaining < chunk.length : want = remaining + 1
+            if want > chunk.length : want = chunk.length
         }
-        r.skip_spaces()
-        if r.peek() == '.' {
-            r.next()
-            continue
+        let n = reader.read(chunk.view(0, want)) ! {
+            if E == .closed : break
+            throw .io(E)
         }
-        return path
+        if n == 0 : break
+        if n > want : throw .io(.read)
+        if max_bytes > 0 && n > max_bytes - out.length {
+            throw .toml(.syntax("TOML input exceeds the maximum byte length of " + max_bytes, 1, 1))
+        }
+        out.write(chunk.view(0, n))
     }
+    return out
 }
 
-fn is_bare_key_byte(ch: u8) bool {
-    if ch >= 'a' && ch <= 'z' : return true
-    if ch >= 'A' && ch <= 'Z' : return true
-    if ch >= '0' && ch <= '9' : return true
-    return ch == '_' || ch == '-'
+/// Reads TOML from an `io.Reader` (enforcing `max_bytes` while reading) and returns a `json.Value`.
++ fn decode_reader(reader: io.Reader, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) json.Value !ReadError {
+    let buf = read_bounded_reader(reader, max_bytes) !>
+    let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, max_depth, max_bytes, max_entries, strict_v1_0, false) ! throw .toml(E)
+    return doc.root.to_json()
 }
 
-// TOML text is UTF-8; anything else is refused before it is read
-fn check_utf8(r: Reader) !Error {
-    let text = r.text
-    let i: uint = 0
-    while i < text.length {
-        let ch = text[i]
-        if ch < 0x80 {
-            i++
-            continue
-        }
-        let size: uint = 0
-        let low: u8 = 0x80
-        let high: u8 = 0xbf
-        if ch >= 0xc2 && ch <= 0xdf : size = 2
-        else if ch >= 0xe0 && ch <= 0xef {
-            size = 3
-            if ch == 0xe0 : low = 0xa0
-            if ch == 0xed : high = 0x9f
-        } else if ch >= 0xf0 && ch <= 0xf4 {
-            size = 4
-            if ch == 0xf0 : low = 0x90
-            if ch == 0xf4 : high = 0x8f
-        }
-        let ok = size > 0 && i + size <= text.length
-        if ok {
-            let second = text[i + 1]
-            if second < low || second > high : ok = false
-            let k: uint = 2
-            while ok && k < size {
-                let next = text[i + k]
-                if next < 0x80 || next > 0xbf : ok = false
-                k++
-            }
-        }
-        if !ok {
-            r.skip(i)
-            r.fail("The text is not valid UTF-8")
-        }
-        i += size
-    }
+/// Reads TOML from an `io.Reader` (enforcing `max_bytes` while reading) and decodes into `T`.
++ fn decode_reader_to[T](reader: io.Reader, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), deny_unknown_fields: bool (false), strict_v1_0: bool (false)) T !ReadError {
+    let buf = read_bounded_reader(reader, max_bytes) !>
+    let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, max_depth, max_bytes, max_entries, strict_v1_0, false) ! throw .toml(E)
+    return view_to[T](doc.root, "", deny_unknown_fields) ! throw .toml(E)
+}
+
+/// Reads TOML from an `io.Reader` (enforcing `max_bytes` while reading) into a lossless `toml.Value`.
++ fn parse_reader(reader: io.Reader, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) Value !ReadError {
+    let buf = read_bounded_reader(reader, max_bytes) !>
+    let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, max_depth, max_bytes, max_entries, strict_v1_0, false) ! throw .toml(E)
+    return doc.root.to_value()
+}
+
+/// Reads TOML from a file at `path` (enforcing `max_bytes` while streaming) and returns a `json.Value`.
++ fn decode_file(path: String, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) json.Value !ReadError {
+    let stream = fs.stream(path) ! throw .io(E)
+    defer stream.close() _
+    return decode_reader(stream, max_depth, max_bytes, max_entries, strict_v1_0) !>
+}
+
+/// Reads TOML from a file at `path` (enforcing `max_bytes` while streaming) and decodes into `T`.
++ fn decode_file_to[T](path: String, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), deny_unknown_fields: bool (false), strict_v1_0: bool (false)) T !ReadError {
+    let stream = fs.stream(path) ! throw .io(E)
+    defer stream.close() _
+    return decode_reader_to[T](stream, max_depth, max_bytes, max_entries, deny_unknown_fields, strict_v1_0) !>
+}
+
+/// Reads TOML from a file at `path` (enforcing `max_bytes` while streaming) into a lossless `toml.Value`.
++ fn parse_file(path: String, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) Value !ReadError {
+    let stream = fs.stream(path) ! throw .io(E)
+    defer stream.close() _
+    return parse_reader(stream, max_depth, max_bytes, max_entries, strict_v1_0) !>
 }

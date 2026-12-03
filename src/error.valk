@@ -1,6 +1,8 @@
+use valk.io
+
 /// Thrown when text is not TOML.
 ///
-/// - `syntax(message, line, column)`: the text does not read as TOML.
+/// - `syntax(message, line, column)`: the text does not read as TOML or exceeds a parser limit.
 /// - `duplicate(message, line, column)`: a key or a table is given twice, which TOML does not allow.
 /// - `type(message)`: a value is not what the type it is read into needs.
 ///
@@ -31,6 +33,40 @@
         return match this : uint {
             .syntax(_, _, col) => col
             .duplicate(_, _, col) => col
+            default => 0
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}
+
+/// Thrown when reading TOML from a file or `io.Reader` fails.
+///
+/// - `io(error)`: reading the underlying stream or opening the file failed.
+/// - `toml(error)`: the bytes read were not valid TOML, exceeded limits, or did not fit the target type.
++ union ReadError {
+    io(io.IoError)
+    toml(Error)
+
+    + get message: String {
+        return match this : String {
+            .io(err) => "I/O error: " + err.to_string()
+            .toml(err) => err.message
+        }
+    }
+
+    + get line: uint {
+        return match this : uint {
+            .toml(err) => err.line
+            default => 0
+        }
+    }
+
+    + get column: uint {
+        return match this : uint {
+            .toml(err) => err.column
             default => 0
         }
     }

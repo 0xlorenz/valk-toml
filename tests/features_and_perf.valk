@@ -1,0 +1,448 @@
+use toml
+use valk.io
+use valk.fs
+use valk.time
+
+class TemporalRecord {
+    day: toml.Date
+    clock: toml.Time
+    local_dt: toml.LocalDateTime
+    offset_dt: toml.OffsetDateTime
+    quoted: String
+}
+
+test "Native TOML Date/Time types and lossless toml.Value round-trip" {
+    let src = "
+        day = 2025-03-15
+        clock = 07:32:05.25
+        local_dt = 2025-03-15T07:32:05
+        offset_dt = 2025-03-15T07:32:05.125-05:30
+        quoted = \"2025-03-15\"
+    "
+    let rec = toml.decode_to[TemporalRecord](src) ! { println(E.message) assert(false) return }
+    assert(rec.day == toml.Date { year: 2025, month: 3, day: 15 })
+    assert(rec.clock == toml.Time { hour: 7, minute: 32, second: 5, nanosecond: 250_000_000 })
+    assert(rec.local_dt.date == rec.day)
+    assert(rec.offset_dt.offset_minutes == -330)
+    assert(rec.quoted == "2025-03-15")
+
+    // Encode back and verify native types stay unquoted while String stays quoted
+    let out = toml.encode_of(rec)
+    assert(out.contains("day = 2025-03-15\n"))
+    assert(out.contains("clock = 07:32:05.25\n"))
+    assert(out.contains("local_dt = 2025-03-15T07:32:05\n"))
+    assert(out.contains("offset_dt = 2025-03-15T07:32:05.125-05:30\n"))
+    assert(out.contains("quoted = \"2025-03-15\"\n"))
+
+    // Quoted date string is NOT accepted as a native Date field
+    let bad_quoted = false
+    toml.decode_to[TemporalRecord]("day = \"2025-03-15\"\nclock = 07:32:00\nlocal_dt = 2025-03-15T07:32:00\noffset_dt = 2025-03-15T07:32:00Z\nquoted = \"x\"\n") ! {
+        assert(E is .type)
+        bad_quoted = true
+    }
+    assert(bad_quoted)
+
+    // Lossless toml.parse -> toml.encode_value preserves unquoted dates/times
+    let val = toml.parse(src) ! { println(E.message) assert(false) return }
+    assert(val.is_table)
+    assert((val.get("day") !!).is_date)
+    assert((val.get("clock") !!).is_time)
+    assert((val.get("local_dt") !!).is_local_datetime)
+    assert((val.get("offset_dt") !!).is_offset_datetime)
+    assert((val.get("quoted") !!).is_string)
+
+    let re_encoded = toml.encode_value(val)
+    assert(re_encoded.contains("day = 2025-03-15\n"))
+    assert(re_encoded.contains("clock = 07:32:05.25\n"))
+    assert(re_encoded.contains("quoted = \"2025-03-15\"\n"))
+
+    // Value.to_type[T] works directly
+    let rec2 = val.to_type[TemporalRecord]() ! { println(E.message) assert(false) return }
+    assert(rec2.day == rec.day && rec2.clock == rec.clock && rec2.offset_dt == rec.offset_dt)
+}
+
+class ChunkedWriter is io.Writer {
+    buf: ByteBuffer (.new(64))
+    max_chunk: uint (7)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let take = data.length > this.max_chunk ? this.max_chunk : data.length
+        this.buf.write(data.view(0, take))
+        return take
+    }
+}
+
+class TinyConfig {
+    name: String
+    port: uint
+}
+
+test "High-perf APIs: local &[u8] inputs, encode_into, encode_in" {
+    let raw = ByteBuffer.new(64)
+    raw.write("name = \"fast\"\nport = 8080\n")
+
+    // Borrowed byte slice inputs work on decode, decode_to, parse, read, validate
+    let slice: local &[u8] = raw.view(0, raw.length)
+    let jdoc = toml.decode(slice) ! { println(E.message) assert(false) return }
+    assert(jdoc["name"].string == "fast")
+    assert(jdoc["port"].int == 8080)
+
+    let cfg = toml.decode_to[TinyConfig](slice) ! { println(E.message) assert(false) return }
+    assert(cfg.name == "fast" && cfg.port == 8080)
+
+    let tval = toml.parse(slice) ! { println(E.message) assert(false) return }
+    assert((tval.get("port") !!).as_int() !! == 8080)
+
+    let view = toml.read(slice) ! { println(E.message) assert(false) return }
+    assert(view["name"].string == "fast")
+    assert(view["port"].int == 8080)
+
+    toml.validate(slice) ! { println(E.message) assert(false) return }
+
+    // encode_into / encode_of_into / encode_value_into with ByteBuffer AND chunked io.Writer
+    let out_buf = ByteBuffer.new(64)
+    let n1 = toml.encode_of_into(cfg, out_buf) ! { assert(false) return }
+    assert(n1 == out_buf.length)
+    assert(out_buf.to_string() == "name = \"fast\"\nport = 8080\n")
+
+    let cw = ChunkedWriter {}
+    let n2 = toml.encode_into(jdoc, cw) ! { assert(false) return }
+    assert(n2 == cw.buf.length)
+    assert(cw.buf.to_string() == "name = \"fast\"\nport = 8080\n")
+
+    let cw2 = ChunkedWriter {}
+    let n3 = toml.encode_value_into(tval, cw2) ! { assert(false) return }
+    assert(n3 == cw2.buf.length)
+    assert(cw2.buf.to_string() == "name = \"fast\"\nport = 8080\n")
+
+    // encode_in / encode_of_in / encode_value_in into stack buffer
+    let stack = [u8]{ 0 x 128 }
+    let w1 = toml.encode_of_in(cfg, stack) ! { assert(false) return }
+    assert(stack.view(0, w1).to_string() == "name = \"fast\"\nport = 8080\n")
+
+    let w2 = toml.encode_in(jdoc, stack) ! { assert(false) return }
+    assert(stack.view(0, w2).to_string() == "name = \"fast\"\nport = 8080\n")
+
+    let w3 = toml.encode_value_in(tval, stack) ! { assert(false) return }
+    assert(stack.view(0, w3).to_string() == "name = \"fast\"\nport = 8080\n")
+
+    // Undersized buffer throws io.IoError.write
+    let tiny = [u8]{ 0 x 4 }
+    let too_small = false
+    toml.encode_of_in(cfg, tiny) ! {
+        assert(E == .write)
+        too_small = true
+    }
+    assert(too_small)
+}
+
+test "High-perf APIs: zero-copy View and validate()" {
+    let text = "
+        title = \"demo\"
+        ports = [80, 443]
+        day = 2026-01-01
+
+        [server]
+        host = \"127.0.0.1\"
+        tls = true
+    "
+    let view = toml.read(text) ! { println(E.message) assert(false) return }
+    assert(view.is_table)
+    assert(view.has("title"))
+    assert(!view.has("missing"))
+    assert(view["title"].string == "demo")
+    assert(view["ports"].is_array)
+    assert(view["ports"].length == 2)
+    assert(view["ports"][1].int == 443)
+    assert(view["server"]["host"].string == "127.0.0.1")
+    assert(view["server"]["tls"].bool)
+    assert(view["day"].is_date)
+    assert((view["day"].date_value() !!) == toml.Date { year: 2026, month: 1, day: 1 })
+    assert(view["does"]["not"]["exist"].is_missing)
+    assert(view.keys().length == 4)
+
+    // validate catches duplicates and syntax errors without building value trees
+    toml.validate(text) ! { assert(false) return }
+    let dup = false
+    toml.validate("a = 1\na = 2\n") ! {
+        assert(E is .duplicate)
+        dup = true
+    }
+    assert(dup)
+    let dup_arr = false
+    toml.validate("a = []\n[[a]]\n") ! {
+        assert(E is .duplicate)
+        dup_arr = true
+    }
+    assert(dup_arr)
+}
+
+test "High-perf APIs: streaming Scanner" {
+    let text = "
+        name = \"stream\"
+        nums = [1, 2]
+        obj = { k = true, d = 2025-05-01 }
+
+        [server]
+        port = 9000
+
+        [[items]]
+        id = 1
+    "
+    let scanner = toml.Scanner.new(text) ! { println(E.message) assert(false) return }
+    let events = Array[String]{}
+    while true {
+        let ev = scanner.next() ! { println(E.message) assert(false) return }
+        match ev {
+            .eof => break
+            .table(p) => events.append("table:" + p.join("."))
+            .array_table(p) => events.append("array_table:" + p.join("."))
+            .key(p) => events.append("key:" + p.join("."))
+            .string(s) => events.append("str:" + s)
+            .int(n) => events.append("int:" + n)
+            .float(_) => events.append("float")
+            .bool(b) => events.append(b ? "bool:true" : "bool:false")
+            .date(d) => events.append("date:" + d.to_string())
+            .time(t) => events.append("time:" + t.to_string())
+            .local_datetime(_) => events.append("ldt")
+            .offset_datetime(_) => events.append("odt")
+            .array_start => events.append("[")
+            .array_end => events.append("]")
+            .inline_table_start => events.append("{")
+            .inline_table_end => events.append("}")
+        }
+    }
+    assert(events.join(",") == "key:name,str:stream,key:nums,[,int:1,int:2,],key:obj,{,key:k,bool:true,key:d,date:2025-05-01,},table:server,key:port,int:9000,array_table:items,key:id,int:1")
+}
+
+class StrictInner {
+    host: String `toml: "bind-host"`
+}
+
+class StrictOuter {
+    name: String
+    skipped: String ("default") `toml: "-"`
+    inner: StrictInner
+}
+
+test "Ergonomics: deny_unknown_fields" {
+    let good = "name = \"ok\"\n[inner]\nbind-host = \"localhost\"\n"
+    let cfg = toml.decode_to[StrictOuter](good, deny_unknown_fields: true) ! { println(E.message) assert(false) return }
+    assert(cfg.name == "ok" && cfg.inner.host == "localhost")
+
+    // Top-level unknown field
+    let u1 = false
+    toml.decode_to[StrictOuter](good + "typo = 1\n", deny_unknown_fields: true) ! {
+        assert(E is .type)
+        assert(E.message == "'inner.typo' is an unknown field")
+        u1 = true
+    }
+    assert(u1)
+
+    // Unknown field at root
+    let u2 = false
+    toml.decode_to[StrictOuter]("name = \"ok\"\nextra = 1\n[inner]\nbind-host = \"h\"\n", deny_unknown_fields: true) ! {
+        assert(E is .type)
+        assert(E.message == "'extra' is an unknown field")
+        u2 = true
+    }
+    assert(u2)
+
+    // Skipped `toml: "-"` field counts as unknown when deny_unknown_fields is true
+    let u3 = false
+    toml.decode_to[StrictOuter]("name = \"ok\"\nskipped = \"bad\"\n[inner]\nbind-host = \"h\"\n", deny_unknown_fields: true) ! {
+        assert(E is .type)
+        assert(E.message == "'skipped' is an unknown field")
+        u3 = true
+    }
+    assert(u3)
+}
+
+test "Ergonomics: strict_v1_0 mode rejects TOML 1.1 additions" {
+    // 1. \e escape
+    toml.validate("a = \"\\e\"\n", strict_v1_0: false) ! { assert(false) return }
+    let r1 = false
+    toml.validate("a = \"\\e\"\n", strict_v1_0: true) ! { r1 = true }
+    assert(r1)
+
+    // 2. \xHH escape
+    let r2 = false
+    toml.validate("a = \"\\x41\"\n", strict_v1_0: true) ! { r2 = true }
+    assert(r2)
+
+    // 3. Multi-line inline table
+    let r3 = false
+    toml.validate("a = {\n x = 1\n}\n", strict_v1_0: true) ! { r3 = true }
+    assert(r3)
+
+    // 4. Trailing comma in inline table
+    let r4 = false
+    toml.validate("a = { x = 1, }\n", strict_v1_0: true) ! { r4 = true }
+    assert(r4)
+
+    // 5. Omitted seconds in time/datetime
+    let r5 = false
+    toml.validate("a = 07:32\n", strict_v1_0: true) ! { r5 = true }
+    assert(r5)
+    let r6 = false
+    toml.validate("a = 1979-05-27T07:32Z\n", strict_v1_0: true) ! { r6 = true }
+    assert(r6)
+
+    // Valid TOML 1.0 still passes strict_v1_0
+    toml.validate("a = { x = 1, y = 2 }\nt = 07:32:00\nd = 1979-05-27T07:32:00Z\ns = \"\\u0041\"\n", strict_v1_0: true) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+}
+
+class EndlessReader is io.Reader {
+    reads: uint (0)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        this.reads++
+        let i: uint = 0
+        while i < buf.length : buf[i++] = 'a'
+        return buf.length
+    }
+}
+
+test "Ergonomics: decode_reader, decode_file, parse_file with bounded max_bytes" {
+    // 1. Reader round-trip
+    let buf = ByteBuffer.new(64)
+    buf.write("name = \"from-reader\"\nport = 4040\n")
+    let cfg = toml.decode_reader_to[TinyConfig](buf.reader()) ! { println(E.message) assert(false) return }
+    assert(cfg.name == "from-reader" && cfg.port == 4040)
+
+    // 2. Oversized/infinite reader stops immediately at max_bytes without OOM
+    let endless = EndlessReader {}
+    let stopped = false
+    toml.decode_reader(endless, max_bytes: 100) ! {
+        assert(E is .toml)
+        stopped = true
+    }
+    assert(stopped)
+    assert(endless.reads <= 2)
+
+    // 3. File round-trip using temp file
+    let tmp_path = "/tmp/valk_toml_test_cfg.toml"
+    fs.write(tmp_path, "name = \"from-file\"\nport = 5050\n") ! { assert(false) return }
+    defer fs.delete_file(tmp_path) _
+
+    let fcfg = toml.decode_file_to[TinyConfig](tmp_path) ! { println(E.message) assert(false) return }
+    assert(fcfg.name == "from-file" && fcfg.port == 5050)
+
+    let fdoc = toml.decode_file(tmp_path) ! { println(E.message) assert(false) return }
+    assert(fdoc["port"].int == 5050)
+
+    let fval = toml.parse_file(tmp_path) ! { println(E.message) assert(false) return }
+    assert((fval.get("name") !!).as_string() !! == "from-file")
+
+    // Missing file throws .io
+    let missing = false
+    toml.decode_file("/tmp/valk_toml_definitely_missing_99999.toml") ! {
+        assert(E is .io)
+        missing = true
+    }
+    assert(missing)
+}
+
+class CustomTag {
+    prefix: String
+    num: int
+
+    + fn to_toml() toml.Value {
+        return .string(this.prefix + ":" + this.num)
+    }
+
+    + static fn from_toml(val: toml.Value) CustomTag !toml.Error {
+        let s = val.as_string() ! throw .type("CustomTag expects a string")
+        let idx = s.index_of_byte(':') ! throw .type("CustomTag expects prefix:num")
+        let p = s.range(0, idx)
+        let n = s.range(idx + 1, s.bytes - idx - 1).to_int() ! throw .type("CustomTag num must be int")
+        return CustomTag { prefix: p, num: n }
+    }
+}
+
+class CustomStr {
+    text: String
+
+    + fn to_toml_string() String {
+        return "S:" + this.text
+    }
+
+    + static fn from_toml_string(raw: String) CustomStr !toml.Error {
+        if !raw.starts_with("S:") : throw .type("CustomStr must start with S:")
+        return CustomStr { text: raw.range(2, raw.bytes - 2) }
+    }
+}
+
+class CustomAndIntMaps {
+    tag: CustomTag
+    str_hook: CustomStr
+    hmap: HashMap[int, String]
+    fmap: FlatMap[int, uint]
+}
+
+test "Ergonomics: public custom hooks (to_toml/from_toml, to_toml_string) and int-keyed maps" {
+    let hm = HashMap[int, String]{}
+    hm.set(1, "one")
+    hm.set(2, "two")
+    let fm = FlatMap[int, uint]{}
+    fm.set(10, 100)
+    fm.set(20, 200)
+
+    let item = CustomAndIntMaps {
+        tag: CustomTag { prefix: "ID", num: 42 }
+        str_hook: CustomStr { text: "hello" }
+        hmap: hm
+        fmap: fm
+    }
+    let out = toml.encode_of(item)
+    assert(out.contains("tag = \"ID:42\""))
+    assert(out.contains("str_hook = \"S:hello\""))
+
+    let back = toml.decode_to[CustomAndIntMaps](out) ! { println(E.message) assert(false) return }
+    assert(back.tag.prefix == "ID" && back.tag.num == 42)
+    assert(back.str_hook.text == "hello")
+    assert(back.hmap.get(1) !? "" == "one")
+    assert(back.hmap.get(2) !? "" == "two")
+    assert(back.fmap.get(10) !? 0 == 100)
+    assert(back.fmap.get(20) !? 0 == 200)
+}
+
+test "Date/Time constructors, validation, and Scanner limits/strict_v1_0" {
+    let d = toml.Date.new(2024, 2, 29) ! { assert(false) return }
+    assert(d.to_string() == "2024-02-29")
+    let bad_leap = false
+    toml.Date.new(2023, 2, 29) ! { bad_leap = true }
+    assert(bad_leap)
+
+    let t = toml.Time.new(23, 59, 60, 500_000_000) ! { assert(false) return }
+    assert(t.to_string() == "23:59:60.5")
+    let bad_t = false
+    toml.Time.new(24, 0, 0) ! { bad_t = true }
+    assert(bad_t)
+
+    let dt = time.DateTime.new(2025, 8, 10, 14, 20, 30, 123000) !!
+    let odt = toml.OffsetDateTime.from_datetime(dt)
+    assert(odt.to_string() == "2025-08-10T14:20:30.123Z")
+    assert((odt.to_datetime() !!).unix_us() == dt.unix_us())
+
+    // Scanner respects max_bytes and strict_v1_0
+    let s_too_big = false
+    toml.Scanner.new("a = 12345\n", max_bytes: 4) ! { s_too_big = true }
+    assert(s_too_big)
+
+    let sc = toml.Scanner.new("a = { x = 1, }\n", strict_v1_0: true) ! { assert(false) return }
+    let sc_failed = false
+    while true {
+        let ev = sc.next() ! {
+            assert(E is .syntax)
+            sc_failed = true
+            break
+        }
+        if ev is .eof : break
+    }
+    assert(sc_failed)
+}
