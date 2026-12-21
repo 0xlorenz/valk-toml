@@ -207,19 +207,19 @@ class Doc {
     fn string_of(node: DocNode) String {
         if node.tag == NODE_STRING_SLICE : return this.source.range(node.a.to(uint), node.b.to(uint))
         if node.tag == NODE_STRING_OWNED {
-            let strings = this.strings ?! return ""
+            let strings = this.strings ?? return ""
             return strings[node.a.to(uint)]
         }
         return ""
     }
 
     fn float_of(node: DocNode) float {
-        let floats = this.floats ?! return 0.0
+        let floats = this.floats ?? return 0.0
         return floats[node.a.to(uint)]
     }
 
     fn temporal_of(node: DocNode) DocTemporal {
-        let temporals = this.temporals ?! return DocTemporal { temporal: ParsedTemporal {} }
+        let temporals = this.temporals ?? return DocTemporal { temporal: ParsedTemporal {} }
         return temporals[node.a.to(uint)]
     }
 

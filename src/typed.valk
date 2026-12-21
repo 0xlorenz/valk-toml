@@ -90,10 +90,10 @@ fn view_to[T](v: View, path: String, deny_unknown_fields: bool) T !Error {
     }
     let result = T {
         #loop properties T as prop
-        prop: <{
+        prop: {
             #if prop.$tag("toml") == "-"
             #if prop.$has_default_value
-            return prop.$default_value
+            <- prop.$default_value
             #else
             #error "Skipped TOML property has no default value"
             #end
@@ -101,11 +101,11 @@ fn view_to[T](v: View, path: String, deny_unknown_fields: bool) T !Error {
             let name = prop.$tag("toml", prop.name)
             let key = path.is_empty() ? name : path + "." + name
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
-            let field = v.get_required(name) ! return prop.$default_value
-            return view_to[prop](field, key, deny_unknown_fields) !>
+            let field = v.get_required(name) ! <- prop.$default_value
+            <- view_to[prop](field, key, deny_unknown_fields) !>
             #else
             let field = v.get_required(name) ! throw .type("'" + key + "' is missing")
-            return view_to[prop](field, key, deny_unknown_fields) !>
+            <- view_to[prop](field, key, deny_unknown_fields) !>
             #end
             #end
         }
@@ -192,10 +192,10 @@ fn toml_value_to_type[T](val: Value, path: String, deny_unknown_fields: bool) T 
     }
     let result = T {
         #loop properties T as prop
-        prop: <{
+        prop: {
             #if prop.$tag("toml") == "-"
             #if prop.$has_default_value
-            return prop.$default_value
+            <- prop.$default_value
             #else
             #error "Skipped TOML property has no default value"
             #end
@@ -203,11 +203,11 @@ fn toml_value_to_type[T](val: Value, path: String, deny_unknown_fields: bool) T 
             let name = prop.$tag("toml", prop.name)
             let key = path.is_empty() ? name : path + "." + name
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
-            let field = source.get(name) ! return prop.$default_value
-            return toml_value_to_type[prop](field, key, deny_unknown_fields) !>
+            let field = source.get(name) ! <- prop.$default_value
+            <- toml_value_to_type[prop](field, key, deny_unknown_fields) !>
             #else
             let field = source.get(name) ! throw .type("'" + key + "' is missing")
-            return toml_value_to_type[prop](field, key, deny_unknown_fields) !>
+            <- toml_value_to_type[prop](field, key, deny_unknown_fields) !>
             #end
             #end
         }

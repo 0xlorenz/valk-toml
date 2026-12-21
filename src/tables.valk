@@ -23,7 +23,7 @@ extend Reader[S] {
         let current = root_table
         let i: uint = 0
         while i + 1 < path.length {
-            let name = path.get(i++) !? ""
+            let name = path.get(i++) ! ""
             let child_node = doc.table_find(current, name)
             if child_node == 0 {
                 this.add_entry() !>
@@ -62,7 +62,7 @@ extend Reader[S] {
         let parent = table_id
         let i: uint = 0
         while i + 1 < path.length {
-            let name = path.get(i++) !? ""
+            let name = path.get(i++) ! ""
             let child_node = doc.table_find(parent, name)
             if child_node == 0 {
                 this.add_entry() !>
@@ -82,7 +82,7 @@ extend Reader[S] {
                 this.fail_duplicate("'" + join_path(path, i) + "' is a value, so nothing can be written inside it")
             }
         }
-        let name = path.get(path.length - 1) !? ""
+        let name = path.get(path.length - 1) ! ""
         if doc.table_find(parent, name) != 0 {
             this.fail_duplicate("'" + join_path(path, path.length) + "' is given twice")
         }
@@ -94,7 +94,7 @@ extend Reader[S] {
     fn open_table(doc: Doc, root_table: u32, path: Array[String]) u32 !Error {
         if path.length == 0 : this.fail("A table needs a name")
         let parent = this.header_parent(doc, root_table, path) !>
-        let name = path.get(path.length - 1) !? ""
+        let name = path.get(path.length - 1) ! ""
         let existing_node = doc.table_find(parent, name)
         if existing_node == 0 {
             this.add_entry() !>
@@ -117,7 +117,7 @@ extend Reader[S] {
     fn open_array_table(doc: Doc, root_table: u32, path: Array[String]) u32 !Error {
         if path.length == 0 : this.fail("A table needs a name")
         let parent = this.header_parent(doc, root_table, path) !>
-        let name = path.get(path.length - 1) !? ""
+        let name = path.get(path.length - 1) ! ""
         this.add_entry() !>
         let existing_node = doc.table_find(parent, name)
         if existing_node == 0 {

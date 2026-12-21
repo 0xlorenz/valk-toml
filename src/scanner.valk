@@ -316,17 +316,17 @@ enum ScanContainer {
         if bytes.equals("inf") || bytes.equals("+inf") {
             this.r.skip_line_bytes(len)
             this.finish_value() !>
-            return .float(parse_float_str("inf") !? 0.0)
+            return .float(parse_float_str("inf") ! 0.0)
         }
         if bytes.equals("-inf") {
             this.r.skip_line_bytes(len)
             this.finish_value() !>
-            return .float(parse_float_str("-inf") !? 0.0)
+            return .float(parse_float_str("-inf") ! 0.0)
         }
         if bytes.equals("nan") || bytes.equals("+nan") || bytes.equals("-nan") {
             this.r.skip_line_bytes(len)
             this.finish_value() !>
-            return .float(parse_float_str("nan") !? 0.0)
+            return .float(parse_float_str("nan") ! 0.0)
         }
         if len > 2 && bytes[0] == '0' {
             let prefix = bytes[1]
@@ -384,7 +384,7 @@ enum ScanContainer {
             this.finish_value() !>
             return .float(num)
         }
-        let whole = parse_decimal_int(bytes, first, negative) ?! this.r.fail("'" + this.r.slice_string(start, len) + "' does not fit in 64 bits")
+        let whole = parse_decimal_int(bytes, first, negative) ?? this.r.fail("'" + this.r.slice_string(start, len) + "' does not fit in 64 bits")
         this.r.skip_line_bytes(len)
         this.finish_value() !>
         return .int(whole)

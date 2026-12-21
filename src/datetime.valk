@@ -292,9 +292,9 @@ fn read_digits_bytes(bytes: local &[u8], at: uint, count: uint) ?uint {
 
 fn parse_date_part(bytes: local &[u8], at: uint) ?Date {
     if at + 10 > bytes.length || bytes[at + 4] != '-' || bytes[at + 7] != '-' : return null
-    let year = read_digits_bytes(bytes, at, 4) ?! return null
-    let month = read_digits_bytes(bytes, at + 5, 2) ?! return null
-    let day = read_digits_bytes(bytes, at + 8, 2) ?! return null
+    let year = read_digits_bytes(bytes, at, 4) ?? return null
+    let month = read_digits_bytes(bytes, at + 5, 2) ?? return null
+    let day = read_digits_bytes(bytes, at + 8, 2) ?? return null
     if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) : return null
     return Date { year: year.to(u16), month: month.to(u8), day: day.to(u8) }
 }
@@ -307,14 +307,14 @@ struct ParsedTime {
 // Parses a time part starting at `at`, returning `ParsedTime` or null.
 fn parse_time_part(bytes: local &[u8], at: uint, strict_v1_0: bool) ?ParsedTime {
     if at + 5 > bytes.length || bytes[at + 2] != ':' : return null
-    let hour = read_digits_bytes(bytes, at, 2) ?! return null
-    let minute = read_digits_bytes(bytes, at + 3, 2) ?! return null
+    let hour = read_digits_bytes(bytes, at, 2) ?? return null
+    let minute = read_digits_bytes(bytes, at + 3, 2) ?? return null
     if hour > 23 || minute > 59 : return null
     let i = at + 5
     let second: uint = 0
     let nanosecond: uint = 0
     if i < bytes.length && bytes[i] == ':' {
-        second = read_digits_bytes(bytes, i + 1, 2) ?! return null
+        second = read_digits_bytes(bytes, i + 1, 2) ?? return null
         if second > 60 : return null
         i += 3
         if i < bytes.length && bytes[i] == '.' {
@@ -350,31 +350,31 @@ fn parse_time_part(bytes: local &[u8], at: uint, strict_v1_0: bool) ?ParsedTime 
 
 fn parse_date_bytes(bytes: local &[u8]) Date !Error {
     if bytes.length != 10 : throw .type("Invalid TOML date")
-    return parse_date_part(bytes, 0) ?! throw .type("Invalid TOML date")
+    return parse_date_part(bytes, 0) ?? throw .type("Invalid TOML date")
 }
 
 fn parse_time_bytes(bytes: local &[u8], strict_v1_0: bool) Time !Error {
-    let parsed = parse_time_part(bytes, 0, strict_v1_0) ?! throw .type("Invalid TOML time")
+    let parsed = parse_time_part(bytes, 0, strict_v1_0) ?? throw .type("Invalid TOML time")
     if parsed.end != bytes.length : throw .type("Invalid TOML time")
     return parsed.time
 }
 
 fn parse_local_datetime_bytes(bytes: local &[u8], strict_v1_0: bool) LocalDateTime !Error {
     if bytes.length < 16 : throw .type("Invalid TOML local date-time")
-    let date = parse_date_part(bytes, 0) ?! throw .type("Invalid TOML local date-time")
+    let date = parse_date_part(bytes, 0) ?? throw .type("Invalid TOML local date-time")
     let sep = bytes[10]
     if sep != 'T' && sep != 't' && sep != ' ' : throw .type("Invalid TOML local date-time")
-    let parsed = parse_time_part(bytes, 11, strict_v1_0) ?! throw .type("Invalid TOML local date-time")
+    let parsed = parse_time_part(bytes, 11, strict_v1_0) ?? throw .type("Invalid TOML local date-time")
     if parsed.end != bytes.length : throw .type("Invalid TOML local date-time")
     return LocalDateTime { date: date, time: parsed.time }
 }
 
 fn parse_offset_datetime_bytes(bytes: local &[u8], strict_v1_0: bool) OffsetDateTime !Error {
     if bytes.length < 17 : throw .type("Invalid TOML offset date-time")
-    let date = parse_date_part(bytes, 0) ?! throw .type("Invalid TOML offset date-time")
+    let date = parse_date_part(bytes, 0) ?? throw .type("Invalid TOML offset date-time")
     let sep = bytes[10]
     if sep != 'T' && sep != 't' && sep != ' ' : throw .type("Invalid TOML offset date-time")
-    let parsed = parse_time_part(bytes, 11, strict_v1_0) ?! throw .type("Invalid TOML offset date-time")
+    let parsed = parse_time_part(bytes, 11, strict_v1_0) ?? throw .type("Invalid TOML offset date-time")
     let i = parsed.end
     if i >= bytes.length : throw .type("Invalid TOML offset date-time")
     if bytes[i] == 'Z' || bytes[i] == 'z' {
@@ -383,8 +383,8 @@ fn parse_offset_datetime_bytes(bytes: local &[u8], strict_v1_0: bool) OffsetDate
     }
     if bytes[i] != '+' && bytes[i] != '-' : throw .type("Invalid TOML offset date-time")
     if i + 6 != bytes.length || bytes[i + 3] != ':' : throw .type("Invalid TOML offset date-time")
-    let hours = read_digits_bytes(bytes, i + 1, 2) ?! throw .type("Invalid TOML offset date-time")
-    let minutes = read_digits_bytes(bytes, i + 4, 2) ?! throw .type("Invalid TOML offset date-time")
+    let hours = read_digits_bytes(bytes, i + 1, 2) ?? throw .type("Invalid TOML offset date-time")
+    let minutes = read_digits_bytes(bytes, i + 4, 2) ?? throw .type("Invalid TOML offset date-time")
     if hours > 23 || minutes > 59 : throw .type("Invalid TOML offset date-time")
     let offset = (hours * 60 + minutes).to(int)
     if bytes[i] == '-' : offset = 0 - offset
@@ -411,18 +411,18 @@ struct ParsedTemporal {
 fn parse_temporal_bytes(bytes: local &[u8], strict_v1_0: bool) ParsedTemporal {
     // Local time: starts with HH:MM
     if bytes.length >= 5 && bytes[2] == ':' {
-        let t = parse_time_part(bytes, 0, strict_v1_0) ?! return ParsedTemporal {}
+        let t = parse_time_part(bytes, 0, strict_v1_0) ?? return ParsedTemporal {}
         if t.end != bytes.length : return ParsedTemporal {}
         return ParsedTemporal { kind: TemporalKind.time, time: t.time }
     }
     // Date, LocalDateTime, or OffsetDateTime
-    let d = parse_date_part(bytes, 0) ?! return ParsedTemporal {}
+    let d = parse_date_part(bytes, 0) ?? return ParsedTemporal {}
     if bytes.length == 10 {
         return ParsedTemporal { kind: TemporalKind.date, date: d }
     }
     let sep = bytes[10]
     if sep != 'T' && sep != 't' && sep != ' ' : return ParsedTemporal {}
-    let t = parse_time_part(bytes, 11, strict_v1_0) ?! return ParsedTemporal {}
+    let t = parse_time_part(bytes, 11, strict_v1_0) ?? return ParsedTemporal {}
     let i = t.end
     if i == bytes.length {
         return ParsedTemporal { kind: TemporalKind.local_datetime, date: d, time: t.time }
@@ -433,8 +433,8 @@ fn parse_temporal_bytes(bytes: local &[u8], strict_v1_0: bool) ParsedTemporal {
     }
     if bytes[i] != '+' && bytes[i] != '-' : return ParsedTemporal {}
     if i + 6 != bytes.length || bytes[i + 3] != ':' : return ParsedTemporal {}
-    let hours = read_digits_bytes(bytes, i + 1, 2) ?! return ParsedTemporal {}
-    let minutes = read_digits_bytes(bytes, i + 4, 2) ?! return ParsedTemporal {}
+    let hours = read_digits_bytes(bytes, i + 1, 2) ?? return ParsedTemporal {}
+    let minutes = read_digits_bytes(bytes, i + 4, 2) ?? return ParsedTemporal {}
     if hours > 23 || minutes > 59 : return ParsedTemporal {}
     let offset = (hours * 60 + minutes).to(int)
     if bytes[i] == '-' : offset = 0 - offset
@@ -453,14 +453,14 @@ fn parse_datetime(text: String) ?time.DateTime {
     let bytes = text.view(0, text.bytes)
     let parsed = parse_temporal_bytes(bytes, false)
     match parsed.kind {
-        TemporalKind.date => return parsed.date.to_datetime() !? null
-        TemporalKind.local_datetime => return (LocalDateTime { date: parsed.date, time: parsed.time }).to_datetime() !? null
+        TemporalKind.date => return parsed.date.to_datetime() ! null
+        TemporalKind.local_datetime => return (LocalDateTime { date: parsed.date, time: parsed.time }).to_datetime() ! null
         TemporalKind.offset_datetime => return (OffsetDateTime {
             date: parsed.date
             time: parsed.time
             offset_minutes: parsed.offset_minutes
             is_utc: parsed.is_utc
-        }).to_datetime() !? null
+        }).to_datetime() ! null
         default => return null
     }
 }

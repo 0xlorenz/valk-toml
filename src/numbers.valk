@@ -34,17 +34,17 @@ extend Reader[S] {
         if bytes.equals("inf") || bytes.equals("+inf") {
             this.skip_line_bytes(len)
             if this.validate_only : return NODE_DUMMY_ID
-            return doc.add_float(parse_float_str("inf") !? 0.0)
+            return doc.add_float(parse_float_str("inf") ! 0.0)
         }
         if bytes.equals("-inf") {
             this.skip_line_bytes(len)
             if this.validate_only : return NODE_DUMMY_ID
-            return doc.add_float(parse_float_str("-inf") !? 0.0)
+            return doc.add_float(parse_float_str("-inf") ! 0.0)
         }
         if bytes.equals("nan") || bytes.equals("+nan") || bytes.equals("-nan") {
             this.skip_line_bytes(len)
             if this.validate_only : return NODE_DUMMY_ID
-            return doc.add_float(parse_float_str("nan") !? 0.0)
+            return doc.add_float(parse_float_str("nan") ! 0.0)
         }
 
         // Base-prefixed integers: 0x.., 0o.., 0b..
@@ -108,7 +108,7 @@ extend Reader[S] {
             return doc.add_float(num)
         }
 
-        let whole = parse_decimal_int(bytes, first, negative) ?! this.fail("'" + this.slice_string(start, len) + "' does not fit in 64 bits")
+        let whole = parse_decimal_int(bytes, first, negative) ?? this.fail("'" + this.slice_string(start, len) + "' does not fit in 64 bits")
         this.skip_line_bytes(len)
         if this.validate_only : return NODE_DUMMY_ID
         return doc.add_int(whole)

@@ -405,10 +405,10 @@ test "Ergonomics: public custom hooks (to_toml/from_toml, to_toml_string) and in
     let back = toml.decode_to[CustomAndIntMaps](out) ! { println(E.message) assert(false) return }
     assert(back.tag.prefix == "ID" && back.tag.num == 42)
     assert(back.str_hook.text == "hello")
-    assert(back.hmap.get(1) !? "" == "one")
-    assert(back.hmap.get(2) !? "" == "two")
-    assert(back.fmap.get(10) !? 0 == 100)
-    assert(back.fmap.get(20) !? 0 == 200)
+    assert(back.hmap.get(1) ! "" == "one")
+    assert(back.hmap.get(2) ! "" == "two")
+    assert(back.fmap.get(10) ! 0 == 100)
+    assert(back.fmap.get(20) ! 0 == 200)
 }
 
 test "Date/Time constructors, validation, and Scanner limits/strict_v1_0" {
