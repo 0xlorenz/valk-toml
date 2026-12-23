@@ -154,3 +154,7 @@ toml.decode(text) ! {
 
 `make test` runs the suite, `make example` runs the example, `make lint` checks the sources
 with `--deny-warnings`, and `make docs` regenerates the API documentation.
+
+## License
+
+[MIT](LICENSE).
