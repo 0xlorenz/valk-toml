@@ -62,7 +62,7 @@ fn view_to[T](v: View, path: String, deny_unknown_fields: bool) T !Error {
     #elif T.$is_float
     let num = v.float_value() ! throw .type("'" + path + "' should be a number")
     let converted = num.to(T)
-    if size_of(T) == 4 && num == num {
+    if size_of(T) == 4 && num - num == 0.0 {
         let diff = converted.to(float) - converted.to(float)
         if diff != diff : throw .type("'" + path + "' should be a number")
     }
@@ -100,7 +100,7 @@ fn view_to[T](v: View, path: String, deny_unknown_fields: bool) T !Error {
             #else
             let name = prop.$tag("toml", prop.name)
             let key = path.is_empty() ? name : path + "." + name
-            #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            #if prop.$has_explicit_default_value || prop.$type.$is_nullable || ((prop.$has_tag("omitempty") || prop.$has_tag("default")) && prop.$has_default_value)
             let field = v.get_required(name) ! <- prop.$default_value
             <- view_to[prop](field, key, deny_unknown_fields) !>
             #else
@@ -165,7 +165,7 @@ fn toml_value_to_type[T](val: Value, path: String, deny_unknown_fields: bool) T 
     #elif T.$is_float
     let num = val.as_float() ! throw .type("'" + path + "' should be a number")
     let converted = num.to(T)
-    if size_of(T) == 4 && num == num {
+    if size_of(T) == 4 && num - num == 0.0 {
         let diff = converted.to(float) - converted.to(float)
         if diff != diff : throw .type("'" + path + "' should be a number")
     }
@@ -202,7 +202,7 @@ fn toml_value_to_type[T](val: Value, path: String, deny_unknown_fields: bool) T 
             #else
             let name = prop.$tag("toml", prop.name)
             let key = path.is_empty() ? name : path + "." + name
-            #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            #if prop.$has_explicit_default_value || prop.$type.$is_nullable || ((prop.$has_tag("omitempty") || prop.$has_tag("default")) && prop.$has_default_value)
             let field = source.get(name) ! <- prop.$default_value
             <- toml_value_to_type[prop](field, key, deny_unknown_fields) !>
             #else

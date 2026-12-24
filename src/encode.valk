@@ -1,18 +1,192 @@
 use valk.json
 use valk.time
 use valk.io
+use valk.fs
 
 @ignore_access
 
-// Direct, allocation-light TOML encoder for `json.Value`, lossless `toml.Value`, and typed `T`.
-// Writes directly into a single `ByteBuffer` with push/pop path tracking, recursion depth
-// guards, cycle detection, and zero in-band sentinel strings.
+// Direct, allocation-light TOML encoder for `json.Value`, lossless `toml.Value`, `View`, and
+// typed `T`. Writes directly into a single `ByteBuffer` with push/pop path tracking, recursion
+// depth guards, cycle detection, and formatting options.
 
 value ENCODE_MAX_DEPTH (512)
 
-// Reusable scratch buffers for `encode_in` / `encode_of_in` / `encode_value_in` (re-entrancy safe)
+/// Formatting options for TOML encoding.
+///
+/// All fields default to `false`, producing standard readable TOML output.
++ struct EncodeOptions {
+    /// Sort table keys lexicographically for deterministic output.
+    + sort_keys: bool (false)
+    /// Omit blank lines between sections and extra spaces around `=`, `,`, `{`, and `}`.
+    + compact: bool (false)
+    /// Encode nested sub-tables and arrays of tables as inline tables (`{ ... }`) instead of `[section]` headers.
+    + inline_tables: bool (false)
+    /// Encode strings containing newlines as triple-quoted multi-line basic strings (`"""..."""`) outside inline tables.
+    + multiline_strings: bool (false)
+    /// Format non-empty arrays across multiple lines with 2-space indentation outside inline tables.
+    + pretty_arrays: bool (false)
+}
+
+// Reusable scratch state for `encode_in` / `encode_of_in` / `encode_value_in` (re-entrancy safe)
 global encode_scratch: ByteBuffer (.new(4096))
+global encode_scratch_path: Array[String] (.{})
+global encode_scratch_stack: Array[uint] (.{})
 global encode_scratch_busy: bool (false)
+
+/// Reusable TOML encoder that retains output buffer and path/cycle-stack capacity across calls.
+///
+/// Use in hot loops to avoid repeated buffer allocations. Call `reset()` to change formatting
+/// options and release oversized buffers.
++ class Encoder {
+    + options: EncodeOptions (.{})
+    - buf: ByteBuffer (.new(256))
+    - path: Array[String] (.{})
+    - stack: Array[uint] (.{})
+
+    /// Creates a reusable encoder with the given `options`.
+    + static fn new(options: EncodeOptions (.{})) Encoder {
+        return Encoder { options: options }
+    }
+
+    /// Updates formatting options and clears/shrinks internal buffers for reuse.
+    + fn reset(options: EncodeOptions (.{})) {
+        this.options = options
+        this.buf.clear()
+        this.path.clear()
+        this.stack.clear()
+        if this.buf.size > 262_144 : this.buf.shrink_capacity(4096)
+    }
+
+    fn prepare() {
+        this.buf.clear()
+        this.path.clear()
+        this.stack.clear()
+    }
+
+    /// Encodes a `json.Value` as TOML.
+    + fn encode(value: json.Value) String {
+        this.prepare()
+        write_json_root(this.buf, value, this.path, this.stack, this.options)
+        return this.buf.to_string()
+    }
+
+    /// Writes a `json.Value` encoded as TOML to `out` and returns the bytes written.
+    + fn encode_into(value: json.Value, out: io.Writer) uint !io.IoError {
+        this.path.clear()
+        this.stack.clear()
+        match out {
+            ByteBuffer as bb => {
+                let before = bb.length
+                write_json_root(bb, value, this.path, this.stack, this.options)
+                return bb.length - before
+            }
+            default => {
+                this.buf.clear()
+                write_json_root(this.buf, value, this.path, this.stack, this.options)
+                io.write_all(out, this.buf.view(0, this.buf.length)) !>
+                return this.buf.length
+            }
+        }
+    }
+
+    /// Encodes a `json.Value` into `out` and returns the bytes written.
+    + fn encode_in(value: json.Value, out: local mut &[u8]) uint !io.IoError {
+        this.prepare()
+        write_json_root(this.buf, value, this.path, this.stack, this.options)
+        return copy_buf_into_slice(this.buf, out) !>
+    }
+
+    /// Encodes a lossless `toml.Value` as TOML.
+    + fn encode_value(value: Value) String {
+        this.prepare()
+        write_toml_root(this.buf, value, this.path, this.stack, this.options)
+        return this.buf.to_string()
+    }
+
+    /// Writes a lossless `toml.Value` encoded as TOML to `out` and returns the bytes written.
+    + fn encode_value_into(value: Value, out: io.Writer) uint !io.IoError {
+        this.path.clear()
+        this.stack.clear()
+        match out {
+            ByteBuffer as bb => {
+                let before = bb.length
+                write_toml_root(bb, value, this.path, this.stack, this.options)
+                return bb.length - before
+            }
+            default => {
+                this.buf.clear()
+                write_toml_root(this.buf, value, this.path, this.stack, this.options)
+                io.write_all(out, this.buf.view(0, this.buf.length)) !>
+                return this.buf.length
+            }
+        }
+    }
+
+    /// Encodes a lossless `toml.Value` into `out` and returns the bytes written.
+    + fn encode_value_in(value: Value, out: local mut &[u8]) uint !io.IoError {
+        this.prepare()
+        write_toml_root(this.buf, value, this.path, this.stack, this.options)
+        return copy_buf_into_slice(this.buf, out) !>
+    }
+
+    /// Encodes a typed value `T` directly as TOML.
+    + fn encode_of(value: $T) String {
+        this.prepare()
+        write_typed_root(this.buf, value, this.path, this.stack, this.options)
+        return this.buf.to_string()
+    }
+
+    /// Writes a typed value `T` encoded as TOML to `out` and returns the bytes written.
+    + fn encode_of_into(value: $T, out: io.Writer) uint !io.IoError {
+        this.path.clear()
+        this.stack.clear()
+        match out {
+            ByteBuffer as bb => {
+                let before = bb.length
+                write_typed_root(bb, value, this.path, this.stack, this.options)
+                return bb.length - before
+            }
+            default => {
+                this.buf.clear()
+                write_typed_root(this.buf, value, this.path, this.stack, this.options)
+                io.write_all(out, this.buf.view(0, this.buf.length)) !>
+                return this.buf.length
+            }
+        }
+    }
+
+    /// Encodes a typed value `T` into `out` and returns the bytes written.
+    + fn encode_of_in(value: $T, out: local mut &[u8]) uint !io.IoError {
+        this.prepare()
+        write_typed_root(this.buf, value, this.path, this.stack, this.options)
+        return copy_buf_into_slice(this.buf, out) !>
+    }
+
+    /// Encodes a `View` directly as TOML.
+    + fn encode_view(view: View) String {
+        this.prepare()
+        write_view_root(this.buf, view, this.path, this.options)
+        return this.buf.to_string()
+    }
+
+    /// Writes a `View` encoded as TOML to `out` and returns the bytes written.
+    + fn encode_view_into(view: View, out: io.Writer) uint !io.IoError {
+        this.path.clear()
+        match out {
+            ByteBuffer as bb => {
+                let before = bb.length
+                write_view_root(bb, view, this.path, this.options)
+                return bb.length - before
+            }
+            default => {
+                this.buf.clear()
+                write_view_root(this.buf, view, this.path, this.options)
+                io.write_all(out, this.buf.view(0, this.buf.length)) !>
+                return this.buf.length
+            }
+        }
+    }
+}
 
 /// Writes a `json.Value` as TOML.
 ///
@@ -23,11 +197,11 @@ global encode_scratch_busy: bool (false)
 /// ```valk
 /// fs.write("config.toml", toml.encode(settings)) ! panic("%{E.message}")
 /// ```
-+ fn encode(value: json.Value) String {
++ fn encode(value: json.Value, options: EncodeOptions (.{})) String {
     let out = ByteBuffer.new(256)
     let path = Array[String]{}
     let stack = Array[uint]{}
-    write_json_root(out, value, path, stack)
+    write_json_root(out, value, path, stack, options)
     return out.into_string()
 }
 
@@ -35,20 +209,20 @@ global encode_scratch_busy: bool (false)
 ///
 /// A `ByteBuffer` is written directly without an extra copy; any other `io.Writer` receives
 /// all bytes via `io.write_all`.
-+ fn encode_into(value: json.Value, out: io.Writer) uint !io.IoError {
++ fn encode_into(value: json.Value, out: io.Writer, options: EncodeOptions (.{})) uint !io.IoError {
     match out {
         ByteBuffer as buf => {
             let before = buf.length
             let path = Array[String]{}
             let stack = Array[uint]{}
-            write_json_root(buf, value, path, stack)
+            write_json_root(buf, value, path, stack, options)
             return buf.length - before
         }
         default => {
             let buf = ByteBuffer.new(256)
             let path = Array[String]{}
             let stack = Array[uint]{}
-            write_json_root(buf, value, path, stack)
+            write_json_root(buf, value, path, stack, options)
             io.write_all(out, buf.view(0, buf.length)) !>
             return buf.length
         }
@@ -59,49 +233,62 @@ global encode_scratch_busy: bool (false)
 /// the number of bytes written.
 ///
 /// Throws `.write` if `out` is too small to hold the encoded output.
-+ fn encode_in(value: json.Value, out: local mut &[u8]) uint !io.IoError {
-    let buf = encode_scratch_busy ? ByteBuffer.new(256) : encode_scratch
++ fn encode_in(value: json.Value, out: local mut &[u8], options: EncodeOptions (.{})) uint !io.IoError {
     let reused = !encode_scratch_busy
+    let buf = reused ? encode_scratch : ByteBuffer.new(256)
+    let path = reused ? encode_scratch_path : Array[String]{}
+    let stack = reused ? encode_scratch_stack : Array[uint]{}
     if reused {
         encode_scratch_busy = true
         buf.clear()
+        path.clear()
+        stack.clear()
     }
     defer {
         if reused {
+            path.clear()
+            stack.clear()
             if buf.size > 262_144 : buf.shrink_capacity(4096)
             encode_scratch_busy = false
         }
     }
-    let path = Array[String]{}
-    let stack = Array[uint]{}
-    write_json_root(buf, value, path, stack)
+    write_json_root(buf, value, path, stack, options)
     return copy_buf_into_slice(buf, out) !>
 }
 
+/// Writes a `json.Value` encoded as TOML directly to the file at `path`.
++ fn write_file(path: String, value: json.Value, options: EncodeOptions (.{})) !io.IoError {
+    let buf = ByteBuffer.new(256)
+    let p = Array[String]{}
+    let stack = Array[uint]{}
+    write_json_root(buf, value, p, stack, options)
+    fs.write(path, buf.view(0, buf.length)) !>
+}
+
 /// Writes a lossless `toml.Value` as TOML, preserving unquoted dates and times.
-+ fn encode_value(value: Value) String {
++ fn encode_value(value: Value, options: EncodeOptions (.{})) String {
     let out = ByteBuffer.new(256)
     let path = Array[String]{}
     let stack = Array[uint]{}
-    write_toml_root(out, value, path, stack)
+    write_toml_root(out, value, path, stack, options)
     return out.into_string()
 }
 
 /// Writes a lossless `toml.Value` encoded as TOML to `out` and returns the bytes written.
-+ fn encode_value_into(value: Value, out: io.Writer) uint !io.IoError {
++ fn encode_value_into(value: Value, out: io.Writer, options: EncodeOptions (.{})) uint !io.IoError {
     match out {
         ByteBuffer as buf => {
             let before = buf.length
             let path = Array[String]{}
             let stack = Array[uint]{}
-            write_toml_root(buf, value, path, stack)
+            write_toml_root(buf, value, path, stack, options)
             return buf.length - before
         }
         default => {
             let buf = ByteBuffer.new(256)
             let path = Array[String]{}
             let stack = Array[uint]{}
-            write_toml_root(buf, value, path, stack)
+            write_toml_root(buf, value, path, stack, options)
             io.write_all(out, buf.view(0, buf.length)) !>
             return buf.length
         }
@@ -111,23 +298,36 @@ global encode_scratch_busy: bool (false)
 /// Encodes a lossless `toml.Value` as TOML into `out` and returns the bytes written.
 ///
 /// Throws `.write` if `out` is too small.
-+ fn encode_value_in(value: Value, out: local mut &[u8]) uint !io.IoError {
-    let buf = encode_scratch_busy ? ByteBuffer.new(256) : encode_scratch
++ fn encode_value_in(value: Value, out: local mut &[u8], options: EncodeOptions (.{})) uint !io.IoError {
     let reused = !encode_scratch_busy
+    let buf = reused ? encode_scratch : ByteBuffer.new(256)
+    let path = reused ? encode_scratch_path : Array[String]{}
+    let stack = reused ? encode_scratch_stack : Array[uint]{}
     if reused {
         encode_scratch_busy = true
         buf.clear()
+        path.clear()
+        stack.clear()
     }
     defer {
         if reused {
+            path.clear()
+            stack.clear()
             if buf.size > 262_144 : buf.shrink_capacity(4096)
             encode_scratch_busy = false
         }
     }
-    let path = Array[String]{}
-    let stack = Array[uint]{}
-    write_toml_root(buf, value, path, stack)
+    write_toml_root(buf, value, path, stack, options)
     return copy_buf_into_slice(buf, out) !>
+}
+
+/// Writes a lossless `toml.Value` encoded as TOML directly to the file at `path`.
++ fn write_file_value(path: String, value: Value, options: EncodeOptions (.{})) !io.IoError {
+    let buf = ByteBuffer.new(256)
+    let p = Array[String]{}
+    let stack = Array[uint]{}
+    write_toml_root(buf, value, p, stack, options)
+    fs.write(path, buf.view(0, buf.length)) !>
 }
 
 /// Writes a class, struct, or value of type `T` directly as TOML without building an
@@ -138,29 +338,29 @@ global encode_scratch_busy: bool (false)
 /// and escaped. Field tags control encoding: `$tag(toml: "name")` (or `` `toml: "name"` ``)
 /// renames a key, `$tag(toml: "-")` skips a field, and `$tag(omitempty)` omits zero, empty,
 /// or null values.
-+ fn encode_of(value: $T) String {
++ fn encode_of(value: $T, options: EncodeOptions (.{})) String {
     let out = ByteBuffer.new(256)
     let path = Array[String]{}
     let stack = Array[uint]{}
-    write_typed_root(out, value, path, stack)
+    write_typed_root(out, value, path, stack, options)
     return out.into_string()
 }
 
 /// Writes `value` encoded as TOML directly to `out` and returns the bytes written.
-+ fn encode_of_into(value: $T, out: io.Writer) uint !io.IoError {
++ fn encode_of_into(value: $T, out: io.Writer, options: EncodeOptions (.{})) uint !io.IoError {
     match out {
         ByteBuffer as buf => {
             let before = buf.length
             let path = Array[String]{}
             let stack = Array[uint]{}
-            write_typed_root(buf, value, path, stack)
+            write_typed_root(buf, value, path, stack, options)
             return buf.length - before
         }
         default => {
             let buf = ByteBuffer.new(256)
             let path = Array[String]{}
             let stack = Array[uint]{}
-            write_typed_root(buf, value, path, stack)
+            write_typed_root(buf, value, path, stack, options)
             io.write_all(out, buf.view(0, buf.length)) !>
             return buf.length
         }
@@ -171,23 +371,36 @@ global encode_scratch_busy: bool (false)
 /// bytes written.
 ///
 /// Throws `.write` if `out` is too small.
-+ fn encode_of_in(value: $T, out: local mut &[u8]) uint !io.IoError {
-    let buf = encode_scratch_busy ? ByteBuffer.new(256) : encode_scratch
++ fn encode_of_in(value: $T, out: local mut &[u8], options: EncodeOptions (.{})) uint !io.IoError {
     let reused = !encode_scratch_busy
+    let buf = reused ? encode_scratch : ByteBuffer.new(256)
+    let path = reused ? encode_scratch_path : Array[String]{}
+    let stack = reused ? encode_scratch_stack : Array[uint]{}
     if reused {
         encode_scratch_busy = true
         buf.clear()
+        path.clear()
+        stack.clear()
     }
     defer {
         if reused {
+            path.clear()
+            stack.clear()
             if buf.size > 262_144 : buf.shrink_capacity(4096)
             encode_scratch_busy = false
         }
     }
-    let path = Array[String]{}
-    let stack = Array[uint]{}
-    write_typed_root(buf, value, path, stack)
+    write_typed_root(buf, value, path, stack, options)
     return copy_buf_into_slice(buf, out) !>
+}
+
+/// Writes a typed value `T` encoded as TOML directly to the file at `path`.
++ fn write_file_of(path: String, value: $T, options: EncodeOptions (.{})) !io.IoError {
+    let buf = ByteBuffer.new(256)
+    let p = Array[String]{}
+    let stack = Array[uint]{}
+    write_typed_root(buf, value, p, stack, options)
+    fs.write(path, buf.view(0, buf.length)) !>
 }
 
 fn copy_buf_into_slice(buf: ByteBuffer, out: local mut &[u8]) uint !io.IoError {
@@ -201,6 +414,25 @@ fn copy_buf_into_slice(buf: ByteBuffer, out: local mut &[u8]) uint !io.IoError {
 }
 
 // --- Shared formatting primitives (zero intermediate allocations) ---
+
+fn write_assign_sep(out: ByteBuffer, options: EncodeOptions) $inline {
+    if options.compact : out.write_byte('=')
+    else : out.write(" = ")
+}
+
+fn write_comma_sep(out: ByteBuffer, options: EncodeOptions) $inline {
+    if options.compact : out.write_byte(',')
+    else : out.write(", ")
+}
+
+fn write_indent(out: ByteBuffer, level: uint) {
+    let i: uint = 0
+    let count = level * 2
+    while i < count {
+        out.write_byte(' ')
+        i++
+    }
+}
 
 fn write_toml_key(out: ByteBuffer, key: String) {
     let bare = key.bytes > 0
@@ -223,6 +455,14 @@ fn write_toml_path(out: ByteBuffer, path: Array[String]) {
     }
 }
 
+fn write_toml_string_opt(out: ByteBuffer, text: String, options: EncodeOptions, in_inline: bool) {
+    if options.multiline_strings && !in_inline && text.contains("\n") {
+        write_toml_multiline_string(out, text)
+        return
+    }
+    write_toml_string(out, text)
+}
+
 fn write_toml_string(out: ByteBuffer, text: String) {
     out.write_byte('"')
     let len = text.bytes
@@ -237,6 +477,8 @@ fn write_toml_string(out: ByteBuffer, text: String) {
             else if ch == '\n' : out.write("\\n")
             else if ch == '\t' : out.write("\\t")
             else if ch == '\r' : out.write("\\r")
+            else if ch == 8 : out.write("\\b")
+            else if ch == 12 : out.write("\\f")
             else {
                 out.write("\\u00")
                 out.write_byte(hex_digit(ch >> 4))
@@ -248,6 +490,46 @@ fn write_toml_string(out: ByteBuffer, text: String) {
     }
     if len > run_start : out.write(text.view(run_start, len - run_start))
     out.write_byte('"')
+}
+
+fn write_toml_multiline_string(out: ByteBuffer, text: String) {
+    out.write("\"\"\"\n")
+    let len = text.bytes
+    let run_start: uint = 0
+    let quote_run: uint = 0
+    let i: uint = 0
+    while i < len {
+        let ch = text[i]
+        if ch == '"' {
+            if quote_run == 2 || i + 1 == len {
+                if i > run_start : out.write(text.view(run_start, i - run_start))
+                out.write("\\\"")
+                run_start = i + 1
+                quote_run = 0
+            } else {
+                quote_run++
+            }
+            i++
+            continue
+        }
+        quote_run = 0
+        if ch == '\\' || ch == '\r' || (ch < 0x20 && ch != '\n' && ch != '\t') || ch == 0x7f {
+            if i > run_start : out.write(text.view(run_start, i - run_start))
+            if ch == '\\' : out.write("\\\\")
+            else if ch == '\r' : out.write("\\r")
+            else if ch == 8 : out.write("\\b")
+            else if ch == 12 : out.write("\\f")
+            else {
+                out.write("\\u00")
+                out.write_byte(hex_digit(ch >> 4))
+                out.write_byte(hex_digit(ch & 0x0f))
+            }
+            run_start = i + 1
+        }
+        i++
+    }
+    if len > run_start : out.write(text.view(run_start, len - run_start))
+    out.write("\"\"\"")
 }
 
 // Writes a float so it always parses back as a TOML float (`2.0`, `-0.0`, `1e300`, `inf`, `-inf`, `nan`).
@@ -280,32 +562,37 @@ fn ptr_id(val: $T) uint $inline {
     return val.@cast(ptr).@cast(uint)
 }
 
+struct SortKeyEntry[K] {
+    text: String
+    key: K
+}
+
 // --- json.Value encoder ---
 
-fn write_json_root(out: ByteBuffer, value: json.Value, path: Array[String], stack: Array[uint]) {
+fn write_json_root(out: ByteBuffer, value: json.Value, path: Array[String], stack: Array[uint], options: EncodeOptions) {
     let start_offset = out.length
     match value {
-        Map[json.Value] as object => write_json_table(out, object, path, start_offset, 0, stack)
-        default => write_json_inline(out, value, 0, stack)
+        Map[json.Value] as object => write_json_table(out, object, path, start_offset, 0, stack, options)
+        default => write_json_inline(out, value, 0, stack, options, false, 0)
     }
 }
 
-fn json_is_table_value(value: json.Value, depth: uint, stack: Array[uint]) bool {
-    if depth >= ENCODE_MAX_DEPTH : return false
+fn json_is_table_value(value: json.Value, depth: uint, stack: Array[uint], options: EncodeOptions) bool {
+    if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return false
     match value {
         Map[json.Value] as obj => return !stack.contains(ptr_id(obj))
         default => return false
     }
 }
 
-fn json_is_table_array(value: json.Value, depth: uint, stack: Array[uint]) bool {
-    if depth >= ENCODE_MAX_DEPTH : return false
+fn json_is_table_array(value: json.Value, depth: uint, stack: Array[uint], options: EncodeOptions) bool {
+    if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return false
     match value {
         Array[json.Value] as array => {
             if array.length == 0 : return false
             if stack.contains(ptr_id(array)) : return false
             each array as item {
-                if !json_is_table_value(item, depth + 1, stack) : return false
+                if !json_is_table_value(item, depth + 1, stack, options) : return false
             }
             return true
         }
@@ -313,68 +600,88 @@ fn json_is_table_array(value: json.Value, depth: uint, stack: Array[uint]) bool 
     }
 }
 
-fn write_json_table(out: ByteBuffer, table: Map[json.Value], path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+fn write_json_table_entry_plain(out: ByteBuffer, key: String, value: json.Value, depth: uint, stack: Array[uint], options: EncodeOptions) {
+    if value.is_null : return
+    if json_is_table_value(value, depth + 1, stack, options) || json_is_table_array(value, depth + 1, stack, options) : return
+    write_toml_key(out, key)
+    write_assign_sep(out, options)
+    write_json_inline(out, value, depth + 1, stack, options, false, 0)
+    out.write_byte('\n')
+}
+
+fn write_json_table_entry_sub(out: ByteBuffer, key: String, value: json.Value, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
+    if value.is_null : return
+    if json_is_table_value(value, depth + 1, stack, options) {
+        match value {
+            Map[json.Value] as object => {
+                path.append(key)
+                if !options.compact && out.length > start_offset : out.write_byte('\n')
+                out.write_byte('[')
+                write_toml_path(out, path)
+                out.write("]\n")
+                write_json_table(out, object, path, start_offset, depth + 1, stack, options)
+                path.pop_last() _
+            }
+            default => {}
+        }
+    } else if json_is_table_array(value, depth + 1, stack, options) {
+        match value {
+            Array[json.Value] as array => {
+                let arr_id = ptr_id(array)
+                stack.append(arr_id)
+                path.append(key)
+                each array as item {
+                    match item {
+                        Map[json.Value] as object => {
+                            if !options.compact && out.length > start_offset : out.write_byte('\n')
+                            out.write("[[")
+                            write_toml_path(out, path)
+                            out.write("]]\n")
+                            write_json_table(out, object, path, start_offset, depth + 1, stack, options)
+                        }
+                        default => {}
+                    }
+                }
+                path.pop_last() _
+                stack.pop_last() _
+            }
+            default => {}
+        }
+    }
+}
+
+fn write_json_table(out: ByteBuffer, table: Map[json.Value], path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
     let id = ptr_id(table)
     if stack.contains(id) : return
     stack.append(id)
     defer stack.pop_last() _
 
-    // Pass 1: plain values (scalars, non-table arrays, cyclic/too-deep refs)
-    each table as value, key {
-        if value.is_null : continue
-        if json_is_table_value(value, depth + 1, stack) || json_is_table_array(value, depth + 1, stack) : continue
-        write_toml_key(out, key)
-        out.write(" = ")
-        write_json_inline(out, value, depth + 1, stack)
-        out.write_byte('\n')
+    if options.sort_keys {
+        let keys = Array[String]{}
+        each table as _, key : keys.append(key)
+        keys.sort()
+        each keys as key {
+            let val = table.get(key) ! continue
+            write_json_table_entry_plain(out, key, val, depth, stack, options)
+        }
+        each keys as key {
+            let val = table.get(key) ! continue
+            write_json_table_entry_sub(out, key, val, path, start_offset, depth, stack, options)
+        }
+        return
     }
 
-    // Pass 2: sub-tables and arrays of tables
     each table as value, key {
-        if value.is_null : continue
-        if json_is_table_value(value, depth + 1, stack) {
-            match value {
-                Map[json.Value] as object => {
-                    path.append(key)
-                    if out.length > start_offset : out.write_byte('\n')
-                    out.write_byte('[')
-                    write_toml_path(out, path)
-                    out.write("]\n")
-                    write_json_table(out, object, path, start_offset, depth + 1, stack)
-                    path.pop_last() _
-                }
-                default => {}
-            }
-        } else if json_is_table_array(value, depth + 1, stack) {
-            match value {
-                Array[json.Value] as array => {
-                    let arr_id = ptr_id(array)
-                    stack.append(arr_id)
-                    path.append(key)
-                    each array as item {
-                        match item {
-                            Map[json.Value] as object => {
-                                if out.length > start_offset : out.write_byte('\n')
-                                out.write("[[")
-                                write_toml_path(out, path)
-                                out.write("]]\n")
-                                write_json_table(out, object, path, start_offset, depth + 1, stack)
-                            }
-                            default => {}
-                        }
-                    }
-                    path.pop_last() _
-                    stack.pop_last() _
-                }
-                default => {}
-            }
-        }
+        write_json_table_entry_plain(out, key, value, depth, stack, options)
+    }
+    each table as value, key {
+        write_json_table_entry_sub(out, key, value, path, start_offset, depth, stack, options)
     }
 }
 
-fn write_json_inline(out: ByteBuffer, value: json.Value, depth: uint, stack: Array[uint]) {
+fn write_json_inline(out: ByteBuffer, value: json.Value, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
     match value {
-        String as text => write_toml_string(out, text)
+        String as text => write_toml_string_opt(out, text, options, in_inline)
         int as number => out.write_int_ascii(number)
         float as number => write_toml_float(out, number)
         bool as yes => out.write(yes ? "true" : "false")
@@ -389,12 +696,23 @@ fn write_json_inline(out: ByteBuffer, value: json.Value, depth: uint, stack: Arr
                 return
             }
             stack.append(id)
-            out.write_byte('[')
-            each array as item, index {
-                if index > 0 : out.write(", ")
-                write_json_inline(out, item, depth + 1, stack)
+            if options.pretty_arrays && !in_inline && !options.compact && array.length > 0 {
+                out.write("[\n")
+                each array as item {
+                    write_indent(out, arr_indent + 1)
+                    write_json_inline(out, item, depth + 1, stack, options, false, arr_indent + 1)
+                    out.write(",\n")
+                }
+                write_indent(out, arr_indent)
+                out.write_byte(']')
+            } else {
+                out.write_byte('[')
+                each array as item, index {
+                    if index > 0 : write_comma_sep(out, options)
+                    write_json_inline(out, item, depth + 1, stack, options, in_inline, arr_indent)
+                }
+                out.write_byte(']')
             }
-            out.write_byte(']')
             stack.pop_last() _
         }
         Map[json.Value] as object => {
@@ -408,17 +726,45 @@ fn write_json_inline(out: ByteBuffer, value: json.Value, depth: uint, stack: Arr
                 return
             }
             stack.append(id)
-            out.write("{ ")
-            let first = true
-            each object as item, key {
-                if item.is_null : continue
-                if !first : out.write(", ")
-                first = false
-                write_toml_key(out, key)
-                out.write(" = ")
-                write_json_inline(out, item, depth + 1, stack)
+            let has_any = false
+            each object as item {
+                if !item.is_null {
+                    has_any = true
+                    break
+                }
             }
-            out.write(" }")
+            if !has_any {
+                out.write("{}")
+                stack.pop_last() _
+                return
+            }
+            out.write(options.compact ? "{" : "{ ")
+            let first = true
+            if options.sort_keys {
+                let keys = Array[String]{}
+                each object as item, key {
+                    if !item.is_null : keys.append(key)
+                }
+                keys.sort()
+                each keys as key {
+                    let item = object.get(key) ! continue
+                    if !first : write_comma_sep(out, options)
+                    first = false
+                    write_toml_key(out, key)
+                    write_assign_sep(out, options)
+                    write_json_inline(out, item, depth + 1, stack, options, true, 0)
+                }
+            } else {
+                each object as item, key {
+                    if item.is_null : continue
+                    if !first : write_comma_sep(out, options)
+                    first = false
+                    write_toml_key(out, key)
+                    write_assign_sep(out, options)
+                    write_json_inline(out, item, depth + 1, stack, options, true, 0)
+                }
+            }
+            out.write(options.compact ? "}" : " }")
             stack.pop_last() _
         }
         default => out.write("\"\"")
@@ -427,30 +773,30 @@ fn write_json_inline(out: ByteBuffer, value: json.Value, depth: uint, stack: Arr
 
 // --- Lossless toml.Value encoder ---
 
-fn write_toml_root(out: ByteBuffer, value: Value, path: Array[String], stack: Array[uint]) {
+fn write_toml_root(out: ByteBuffer, value: Value, path: Array[String], stack: Array[uint], options: EncodeOptions) {
     let start_offset = out.length
     match value {
-        .table(tbl) => write_toml_val_table(out, tbl, path, start_offset, 0, stack)
-        default => write_toml_val_inline(out, value, 0, stack)
+        .table(tbl) => write_toml_val_table(out, tbl, path, start_offset, 0, stack, options)
+        default => write_toml_val_inline(out, value, 0, stack, options, false, 0)
     }
 }
 
-fn toml_val_is_table(value: Value, depth: uint, stack: Array[uint]) bool {
-    if depth >= ENCODE_MAX_DEPTH : return false
+fn toml_val_is_table(value: Value, depth: uint, stack: Array[uint], options: EncodeOptions) bool {
+    if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return false
     match value {
         .table(tbl) => return !stack.contains(ptr_id(tbl))
         default => return false
     }
 }
 
-fn toml_val_is_table_array(value: Value, depth: uint, stack: Array[uint]) bool {
-    if depth >= ENCODE_MAX_DEPTH : return false
+fn toml_val_is_table_array(value: Value, depth: uint, stack: Array[uint], options: EncodeOptions) bool {
+    if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return false
     match value {
         .array(arr) => {
             if arr.length == 0 : return false
             if stack.contains(ptr_id(arr)) : return false
             each arr as item {
-                if !toml_val_is_table(item, depth + 1, stack) : return false
+                if !toml_val_is_table(item, depth + 1, stack, options) : return false
             }
             return true
         }
@@ -458,64 +804,86 @@ fn toml_val_is_table_array(value: Value, depth: uint, stack: Array[uint]) bool {
     }
 }
 
-fn write_toml_val_table(out: ByteBuffer, table: Map[Value], path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+fn write_toml_val_entry_plain(out: ByteBuffer, key: String, value: Value, depth: uint, stack: Array[uint], options: EncodeOptions) {
+    if toml_val_is_table(value, depth + 1, stack, options) || toml_val_is_table_array(value, depth + 1, stack, options) : return
+    write_toml_key(out, key)
+    write_assign_sep(out, options)
+    write_toml_val_inline(out, value, depth + 1, stack, options, false, 0)
+    out.write_byte('\n')
+}
+
+fn write_toml_val_entry_sub(out: ByteBuffer, key: String, value: Value, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
+    if toml_val_is_table(value, depth + 1, stack, options) {
+        match value {
+            .table(object) => {
+                path.append(key)
+                if !options.compact && out.length > start_offset : out.write_byte('\n')
+                out.write_byte('[')
+                write_toml_path(out, path)
+                out.write("]\n")
+                write_toml_val_table(out, object, path, start_offset, depth + 1, stack, options)
+                path.pop_last() _
+            }
+            default => {}
+        }
+    } else if toml_val_is_table_array(value, depth + 1, stack, options) {
+        match value {
+            .array(array) => {
+                let arr_id = ptr_id(array)
+                stack.append(arr_id)
+                path.append(key)
+                each array as item {
+                    match item {
+                        .table(object) => {
+                            if !options.compact && out.length > start_offset : out.write_byte('\n')
+                            out.write("[[")
+                            write_toml_path(out, path)
+                            out.write("]]\n")
+                            write_toml_val_table(out, object, path, start_offset, depth + 1, stack, options)
+                        }
+                        default => {}
+                    }
+                }
+                path.pop_last() _
+                stack.pop_last() _
+            }
+            default => {}
+        }
+    }
+}
+
+fn write_toml_val_table(out: ByteBuffer, table: Map[Value], path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
     let id = ptr_id(table)
     if stack.contains(id) : return
     stack.append(id)
     defer stack.pop_last() _
 
-    each table as value, key {
-        if toml_val_is_table(value, depth + 1, stack) || toml_val_is_table_array(value, depth + 1, stack) : continue
-        write_toml_key(out, key)
-        out.write(" = ")
-        write_toml_val_inline(out, value, depth + 1, stack)
-        out.write_byte('\n')
+    if options.sort_keys {
+        let keys = Array[String]{}
+        each table as _, key : keys.append(key)
+        keys.sort()
+        each keys as key {
+            let val = table.get(key) ! continue
+            write_toml_val_entry_plain(out, key, val, depth, stack, options)
+        }
+        each keys as key {
+            let val = table.get(key) ! continue
+            write_toml_val_entry_sub(out, key, val, path, start_offset, depth, stack, options)
+        }
+        return
     }
 
     each table as value, key {
-        if toml_val_is_table(value, depth + 1, stack) {
-            match value {
-                .table(object) => {
-                    path.append(key)
-                    if out.length > start_offset : out.write_byte('\n')
-                    out.write_byte('[')
-                    write_toml_path(out, path)
-                    out.write("]\n")
-                    write_toml_val_table(out, object, path, start_offset, depth + 1, stack)
-                    path.pop_last() _
-                }
-                default => {}
-            }
-        } else if toml_val_is_table_array(value, depth + 1, stack) {
-            match value {
-                .array(array) => {
-                    let arr_id = ptr_id(array)
-                    stack.append(arr_id)
-                    path.append(key)
-                    each array as item {
-                        match item {
-                            .table(object) => {
-                                if out.length > start_offset : out.write_byte('\n')
-                                out.write("[[")
-                                write_toml_path(out, path)
-                                out.write("]]\n")
-                                write_toml_val_table(out, object, path, start_offset, depth + 1, stack)
-                            }
-                            default => {}
-                        }
-                    }
-                    path.pop_last() _
-                    stack.pop_last() _
-                }
-                default => {}
-            }
-        }
+        write_toml_val_entry_plain(out, key, value, depth, stack, options)
+    }
+    each table as value, key {
+        write_toml_val_entry_sub(out, key, value, path, start_offset, depth, stack, options)
     }
 }
 
-fn write_toml_val_inline(out: ByteBuffer, value: Value, depth: uint, stack: Array[uint]) {
+fn write_toml_val_inline(out: ByteBuffer, value: Value, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
     match value {
-        .string(text) => write_toml_string(out, text)
+        .string(text) => write_toml_string_opt(out, text, options, in_inline)
         .int(number) => out.write_int_ascii(number)
         .float(number) => write_toml_float(out, number)
         .bool(yes) => out.write(yes ? "true" : "false")
@@ -534,12 +902,23 @@ fn write_toml_val_inline(out: ByteBuffer, value: Value, depth: uint, stack: Arra
                 return
             }
             stack.append(id)
-            out.write_byte('[')
-            each array as item, index {
-                if index > 0 : out.write(", ")
-                write_toml_val_inline(out, item, depth + 1, stack)
+            if options.pretty_arrays && !in_inline && !options.compact && array.length > 0 {
+                out.write("[\n")
+                each array as item {
+                    write_indent(out, arr_indent + 1)
+                    write_toml_val_inline(out, item, depth + 1, stack, options, false, arr_indent + 1)
+                    out.write(",\n")
+                }
+                write_indent(out, arr_indent)
+                out.write_byte(']')
+            } else {
+                out.write_byte('[')
+                each array as item, index {
+                    if index > 0 : write_comma_sep(out, options)
+                    write_toml_val_inline(out, item, depth + 1, stack, options, in_inline, arr_indent)
+                }
+                out.write_byte(']')
             }
-            out.write_byte(']')
             stack.pop_last() _
         }
         .table(object) => {
@@ -552,23 +931,232 @@ fn write_toml_val_inline(out: ByteBuffer, value: Value, depth: uint, stack: Arra
                 out.write("\"(recursion)\"")
                 return
             }
-            stack.append(id)
-            out.write("{ ")
-            let first = true
-            each object as item, key {
-                if !first : out.write(", ")
-                first = false
-                write_toml_key(out, key)
-                out.write(" = ")
-                write_toml_val_inline(out, item, depth + 1, stack)
+            if object.length == 0 {
+                out.write("{}")
+                return
             }
-            out.write(" }")
+            stack.append(id)
+            out.write(options.compact ? "{" : "{ ")
+            let first = true
+            if options.sort_keys {
+                let keys = Array[String]{}
+                each object as _, key : keys.append(key)
+                keys.sort()
+                each keys as key {
+                    let item = object.get(key) ! continue
+                    if !first : write_comma_sep(out, options)
+                    first = false
+                    write_toml_key(out, key)
+                    write_assign_sep(out, options)
+                    write_toml_val_inline(out, item, depth + 1, stack, options, true, 0)
+                }
+            } else {
+                each object as item, key {
+                    if !first : write_comma_sep(out, options)
+                    first = false
+                    write_toml_key(out, key)
+                    write_assign_sep(out, options)
+                    write_toml_val_inline(out, item, depth + 1, stack, options, true, 0)
+                }
+            }
+            out.write(options.compact ? "}" : " }")
             stack.pop_last() _
         }
     }
 }
 
-// --- Direct typed encoder (zero intermediate json.Value tree, zero DATE_MARK) ---
+// --- Direct View encoder ---
+
+fn write_view_root(out: ByteBuffer, view: View, path: Array[String], options: EncodeOptions) {
+    let start_offset = out.length
+    let n = view.node()
+    if n.tag == NODE_TABLE {
+        write_view_table(out, view.doc, n.a, path, start_offset, 0, options)
+        return
+    }
+    write_view_inline(out, view.doc, view.index, 0, options, false, 0)
+}
+
+fn view_is_table(doc: Doc, node_id: u32, depth: uint, options: EncodeOptions) bool {
+    if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return false
+    return doc.nodes[node_id.to(uint)].tag == NODE_TABLE
+}
+
+fn view_is_table_array(doc: Doc, node_id: u32, depth: uint, options: EncodeOptions) bool {
+    if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return false
+    let n = doc.nodes[node_id.to(uint)]
+    if n.tag != NODE_ARRAY : return false
+    let arr = doc.arrays[n.a.to(uint)]
+    if arr.items.length == 0 : return false
+    each arr.items as item_id {
+        if doc.nodes[item_id.to(uint)].tag != NODE_TABLE : return false
+    }
+    return true
+}
+
+fn write_view_entry_plain(out: ByteBuffer, doc: Doc, key: String, val_node: u32, depth: uint, options: EncodeOptions) {
+    if view_is_table(doc, val_node, depth + 1, options) || view_is_table_array(doc, val_node, depth + 1, options) : return
+    write_toml_key(out, key)
+    write_assign_sep(out, options)
+    write_view_inline(out, doc, val_node, depth + 1, options, false, 0)
+    out.write_byte('\n')
+}
+
+fn write_view_entry_sub(out: ByteBuffer, doc: Doc, key: String, val_node: u32, path: Array[String], start_offset: uint, depth: uint, options: EncodeOptions) {
+    if view_is_table(doc, val_node, depth + 1, options) {
+        let sub_tbl_id = doc.nodes[val_node.to(uint)].a
+        path.append(key)
+        if !options.compact && out.length > start_offset : out.write_byte('\n')
+        out.write_byte('[')
+        write_toml_path(out, path)
+        out.write("]\n")
+        write_view_table(out, doc, sub_tbl_id, path, start_offset, depth + 1, options)
+        path.pop_last() _
+    } else if view_is_table_array(doc, val_node, depth + 1, options) {
+        let arr = doc.arrays[doc.nodes[val_node.to(uint)].a.to(uint)]
+        path.append(key)
+        each arr.items as item_id {
+            let sub_tbl_id = doc.nodes[item_id.to(uint)].a
+            if !options.compact && out.length > start_offset : out.write_byte('\n')
+            out.write("[[")
+            write_toml_path(out, path)
+            out.write("]]\n")
+            write_view_table(out, doc, sub_tbl_id, path, start_offset, depth + 1, options)
+        }
+        path.pop_last() _
+    }
+}
+
+fn write_view_table(out: ByteBuffer, doc: Doc, tbl_id: u32, path: Array[String], start_offset: uint, depth: uint, options: EncodeOptions) {
+    let tbl = doc.tables[tbl_id.to(uint)]
+    if options.sort_keys {
+        let keys = Array[String]{}
+        each tbl.entries as entry : keys.append(entry.key)
+        keys.sort()
+        each keys as key {
+            let val_node = tbl.find(key)
+            if val_node != 0 : write_view_entry_plain(out, doc, key, val_node, depth, options)
+        }
+        each keys as key {
+            let val_node = tbl.find(key)
+            if val_node != 0 : write_view_entry_sub(out, doc, key, val_node, path, start_offset, depth, options)
+        }
+        return
+    }
+    each tbl.entries as entry {
+        write_view_entry_plain(out, doc, entry.key, entry.value_node, depth, options)
+    }
+    each tbl.entries as entry {
+        write_view_entry_sub(out, doc, entry.key, entry.value_node, path, start_offset, depth, options)
+    }
+}
+
+fn write_view_inline(out: ByteBuffer, doc: Doc, node_id: u32, depth: uint, options: EncodeOptions, in_inline: bool, arr_indent: uint) {
+    let n = doc.nodes[node_id.to(uint)]
+    if n.tag == NODE_STRING_SLICE || n.tag == NODE_STRING_OWNED {
+        write_toml_string_opt(out, doc.string_of(n), options, in_inline)
+        return
+    }
+    if n.tag == NODE_INT {
+        out.write_int_ascii(n.int_val)
+        return
+    }
+    if n.tag == NODE_FLOAT {
+        write_toml_float(out, doc.float_of(n))
+        return
+    }
+    if n.tag == NODE_TRUE {
+        out.write("true")
+        return
+    }
+    if n.tag == NODE_FALSE {
+        out.write("false")
+        return
+    }
+    if n.tag == NODE_DATE {
+        doc.temporal_of(n).temporal.date.write_to(out)
+        return
+    }
+    if n.tag == NODE_TIME {
+        doc.temporal_of(n).temporal.time.write_to(out)
+        return
+    }
+    if n.tag == NODE_LOCAL_DATETIME {
+        let t = doc.temporal_of(n).temporal
+        (LocalDateTime { date: t.date, time: t.time }).write_to(out)
+        return
+    }
+    if n.tag == NODE_OFFSET_DATETIME {
+        let t = doc.temporal_of(n).temporal
+        (OffsetDateTime { date: t.date, time: t.time, offset_minutes: t.offset_minutes, is_utc: t.is_utc }).write_to(out)
+        return
+    }
+    if n.tag == NODE_ARRAY {
+        if depth >= ENCODE_MAX_DEPTH {
+            out.write("\"(too deep)\"")
+            return
+        }
+        let arr = doc.arrays[n.a.to(uint)]
+        if options.pretty_arrays && !in_inline && !options.compact && arr.items.length > 0 {
+            out.write("[\n")
+            each arr.items as item_id {
+                write_indent(out, arr_indent + 1)
+                write_view_inline(out, doc, item_id, depth + 1, options, false, arr_indent + 1)
+                out.write(",\n")
+            }
+            write_indent(out, arr_indent)
+            out.write_byte(']')
+        } else {
+            out.write_byte('[')
+            each arr.items as item_id, idx {
+                if idx > 0 : write_comma_sep(out, options)
+                write_view_inline(out, doc, item_id, depth + 1, options, in_inline, arr_indent)
+            }
+            out.write_byte(']')
+        }
+        return
+    }
+    if n.tag == NODE_TABLE {
+        if depth >= ENCODE_MAX_DEPTH {
+            out.write("\"(too deep)\"")
+            return
+        }
+        let tbl = doc.tables[n.a.to(uint)]
+        if tbl.entries.length == 0 {
+            out.write("{}")
+            return
+        }
+        out.write(options.compact ? "{" : "{ ")
+        let first = true
+        if options.sort_keys {
+            let keys = Array[String]{}
+            each tbl.entries as entry : keys.append(entry.key)
+            keys.sort()
+            each keys as key {
+                let val_node = tbl.find(key)
+                if val_node == 0 : continue
+                if !first : write_comma_sep(out, options)
+                first = false
+                write_toml_key(out, key)
+                write_assign_sep(out, options)
+                write_view_inline(out, doc, val_node, depth + 1, options, true, 0)
+            }
+        } else {
+            each tbl.entries as entry {
+                if !first : write_comma_sep(out, options)
+                first = false
+                write_toml_key(out, entry.key)
+                write_assign_sep(out, options)
+                write_view_inline(out, doc, entry.value_node, depth + 1, options, true, 0)
+            }
+        }
+        out.write(options.compact ? "}" : " }")
+        return
+    }
+    out.write("\"\"")
+}
+
+// --- Direct typed encoder (zero intermediate json.Value tree) ---
 
 enum TypedKind {
     skip
@@ -577,32 +1165,40 @@ enum TypedKind {
     table_array
 }
 
-fn classify_typed(data: $T, depth: uint, stack: Array[uint]) TypedKind {
+fn classify_typed(data: $T, depth: uint, stack: Array[uint], options: EncodeOptions) TypedKind {
     #if T.$is_nullable
     if !isset(data) : return TypedKind.skip
-    return classify_typed(data, depth, stack)
+    return classify_typed(data, depth, stack, options)
+    #elif T.$is_type_of(View)
+    if depth > 0 && options.inline_tables : return TypedKind.inline
+    if view_is_table(data.doc, data.index, depth, options) : return TypedKind.table
+    if view_is_table_array(data.doc, data.index, depth, options) : return TypedKind.table_array
+    return TypedKind.inline
     #elif T.$is_type_of(Value)
-    if toml_val_is_table(data, depth, stack) : return TypedKind.table
-    if toml_val_is_table_array(data, depth, stack) : return TypedKind.table_array
+    if depth > 0 && options.inline_tables : return TypedKind.inline
+    if toml_val_is_table(data, depth, stack, options) : return TypedKind.table
+    if toml_val_is_table_array(data, depth, stack, options) : return TypedKind.table_array
     return TypedKind.inline
     #elif T.$is_type_of(json.Value)
     if data.is_null : return TypedKind.skip
-    if json_is_table_value(data, depth, stack) : return TypedKind.table
-    if json_is_table_array(data, depth, stack) : return TypedKind.table_array
+    if depth > 0 && options.inline_tables : return TypedKind.inline
+    if json_is_table_value(data, depth, stack, options) : return TypedKind.table
+    if json_is_table_array(data, depth, stack, options) : return TypedKind.table_array
     return TypedKind.inline
     #elif T.$is_type_of(String) || T.$is_type_of(Date) || T.$is_type_of(Time) || T.$is_type_of(LocalDateTime) || T.$is_type_of(OffsetDateTime) || T.$is_type_of(time.DateTime) || T.$is_integer || T.$is_float || T.$is_bool || T.$is_enum
     return TypedKind.inline
     #elif T.$has_method(to_toml)
-    return classify_typed(data.to_toml(), depth, stack)
+    return classify_typed(data.to_toml(), depth, stack, options)
     #elif T.$has_method(to_toml_string) || T.$has_method(to_json_string)
     return TypedKind.inline
     #elif T.$has_method(_toml_classify)
-    return data._toml_classify(depth, stack)
+    return data._toml_classify(depth, stack, options)
     #elif T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
     let jv = json.from(data)
-    return classify_typed(jv, depth, stack)
+    return classify_typed(jv, depth, stack, options)
     #else
     if depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
+    if depth > 0 && options.inline_tables : return TypedKind.inline
     #if T.$is_pointer
     if stack.contains(ptr_id(data)) : return TypedKind.inline
     #end
@@ -610,36 +1206,39 @@ fn classify_typed(data: $T, depth: uint, stack: Array[uint]) TypedKind {
     #end
 }
 
-fn write_typed_root(out: ByteBuffer, data: $T, path: Array[String], stack: Array[uint]) {
+fn write_typed_root(out: ByteBuffer, data: $T, path: Array[String], stack: Array[uint], options: EncodeOptions) {
     let start_offset = out.length
-    let kind = classify_typed(data, 0, stack)
+    let kind = classify_typed(data, 0, stack, options)
     match kind {
-        TypedKind.table => write_typed_table_body(out, data, path, start_offset, 0, stack)
+        TypedKind.table => write_typed_table_body(out, data, path, start_offset, 0, stack, options)
         TypedKind.skip => {}
-        default => write_typed_inline(out, data, 0, stack)
+        default => write_typed_inline(out, data, 0, stack, options, false, 0)
     }
 }
 
-fn write_typed_table_body(out: ByteBuffer, data: $T, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+fn write_typed_table_body(out: ByteBuffer, data: $T, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
     #if T.$is_nullable
     if !isset(data) : return
-    write_typed_table_body(out, data, path, start_offset, depth, stack)
+    write_typed_table_body(out, data, path, start_offset, depth, stack, options)
+    #elif T.$is_type_of(View)
+    let n = data.node()
+    if n.tag == NODE_TABLE : write_view_table(out, data.doc, n.a, path, start_offset, depth, options)
     #elif T.$is_type_of(Value)
     match data {
-        .table(tbl) => write_toml_val_table(out, tbl, path, start_offset, depth, stack)
+        .table(tbl) => write_toml_val_table(out, tbl, path, start_offset, depth, stack, options)
         default => {}
     }
     #elif T.$is_type_of(json.Value)
     match data {
-        Map[json.Value] as obj => write_json_table(out, obj, path, start_offset, depth, stack)
+        Map[json.Value] as obj => write_json_table(out, obj, path, start_offset, depth, stack, options)
         default => {}
     }
     #elif T.$has_method(to_toml)
-    write_typed_table_body(out, data.to_toml(), path, start_offset, depth, stack)
+    write_typed_table_body(out, data.to_toml(), path, start_offset, depth, stack, options)
     #elif T.$has_method(_toml_write_table_body)
-    data._toml_write_table_body(out, path, start_offset, depth, stack)
+    data._toml_write_table_body(out, path, start_offset, depth, stack, options)
     #elif T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack)
-    write_typed_table_body(out, json.from(data), path, start_offset, depth, stack)
+    write_typed_table_body(out, json.from(data), path, start_offset, depth, stack, options)
     #elif T.$is_structural && !T.$is_type_of(String) && !T.$is_type_of(Date) && !T.$is_type_of(Time) && !T.$is_type_of(LocalDateTime) && !T.$is_type_of(OffsetDateTime) && !T.$is_type_of(time.DateTime) && !T.$has_method(to_toml_string) && !T.$has_method(to_json_string)
     #if T.$is_pointer
     let id = ptr_id(data)
@@ -648,6 +1247,62 @@ fn write_typed_table_body(out: ByteBuffer, data: $T, path: Array[String], start_
     defer stack.pop_last() _
     #end
 
+    if options.sort_keys {
+        let inline_keys = Array[String]{}
+        let sub_keys = Array[String]{}
+        #loop object data as prop
+        #if prop.$tag("toml") != "-"
+        let keep_s = true
+        #if prop.$has_tag("omitempty")
+        if is_empty_value(prop) : keep_s = false
+        #end
+        if keep_s {
+            let k = classify_typed(prop, depth + 1, stack, options)
+            if k == TypedKind.inline : inline_keys.append(prop.$tag("toml", prop.name))
+            else if k == TypedKind.table || k == TypedKind.table_array : sub_keys.append(prop.$tag("toml", prop.name))
+        }
+        #end
+        #end
+        inline_keys.sort()
+        sub_keys.sort()
+
+        each inline_keys as target_key {
+            #loop object data as prop
+            #if prop.$tag("toml") != "-"
+            if prop.$tag("toml", prop.name) == target_key {
+                write_toml_key(out, target_key)
+                write_assign_sep(out, options)
+                write_typed_inline(out, prop, depth + 1, stack, options, false, 0)
+                out.write_byte('\n')
+            }
+            #end
+            #end
+        }
+        each sub_keys as target_key {
+            #loop object data as prop
+            #if prop.$tag("toml") != "-"
+            if prop.$tag("toml", prop.name) == target_key {
+                let k = classify_typed(prop, depth + 1, stack, options)
+                if k == TypedKind.table {
+                    path.append(target_key)
+                    if !options.compact && out.length > start_offset : out.write_byte('\n')
+                    out.write_byte('[')
+                    write_toml_path(out, path)
+                    out.write("]\n")
+                    write_typed_table_body(out, prop, path, start_offset, depth + 1, stack, options)
+                    path.pop_last() _
+                } else if k == TypedKind.table_array {
+                    path.append(target_key)
+                    write_typed_table_array(out, prop, path, start_offset, depth + 1, stack, options)
+                    path.pop_last() _
+                }
+            }
+            #end
+            #end
+        }
+        return
+    }
+
     // Pass 1: inline fields (scalars, non-table arrays, cyclic/too-deep refs)
     #loop object data as prop
     #if prop.$tag("toml") != "-"
@@ -655,10 +1310,10 @@ fn write_typed_table_body(out: ByteBuffer, data: $T, path: Array[String], start_
     #if prop.$has_tag("omitempty")
     if is_empty_value(prop) : emit_inline = false
     #end
-    if emit_inline && classify_typed(prop, depth + 1, stack) == TypedKind.inline {
+    if emit_inline && classify_typed(prop, depth + 1, stack, options) == TypedKind.inline {
         write_toml_key(out, prop.$tag("toml", prop.name))
-        out.write(" = ")
-        write_typed_inline(out, prop, depth + 1, stack)
+        write_assign_sep(out, options)
+        write_typed_inline(out, prop, depth + 1, stack, options, false, 0)
         out.write_byte('\n')
     }
     #end
@@ -672,18 +1327,18 @@ fn write_typed_table_body(out: ByteBuffer, data: $T, path: Array[String], start_
     if is_empty_value(prop) : emit_sub = false
     #end
     if emit_sub {
-        let k = classify_typed(prop, depth + 1, stack)
+        let k = classify_typed(prop, depth + 1, stack, options)
         if k == TypedKind.table {
             path.append(prop.$tag("toml", prop.name))
-            if out.length > start_offset : out.write_byte('\n')
+            if !options.compact && out.length > start_offset : out.write_byte('\n')
             out.write_byte('[')
             write_toml_path(out, path)
             out.write("]\n")
-            write_typed_table_body(out, prop, path, start_offset, depth + 1, stack)
+            write_typed_table_body(out, prop, path, start_offset, depth + 1, stack, options)
             path.pop_last() _
         } else if k == TypedKind.table_array {
             path.append(prop.$tag("toml", prop.name))
-            write_typed_table_array(out, prop, path, start_offset, depth + 1, stack)
+            write_typed_table_array(out, prop, path, start_offset, depth + 1, stack, options)
             path.pop_last() _
         }
     }
@@ -692,10 +1347,23 @@ fn write_typed_table_body(out: ByteBuffer, data: $T, path: Array[String], start_
     #end
 }
 
-fn write_typed_table_array(out: ByteBuffer, data: $T, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+fn write_typed_table_array(out: ByteBuffer, data: $T, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
     #if T.$is_nullable
     if !isset(data) : return
-    write_typed_table_array(out, data, path, start_offset, depth, stack)
+    write_typed_table_array(out, data, path, start_offset, depth, stack, options)
+    #elif T.$is_type_of(View)
+    let n = data.node()
+    if n.tag == NODE_ARRAY {
+        let arr = data.doc.arrays[n.a.to(uint)]
+        each arr.items as item_id {
+            let sub_tbl_id = data.doc.nodes[item_id.to(uint)].a
+            if !options.compact && out.length > start_offset : out.write_byte('\n')
+            out.write("[[")
+            write_toml_path(out, path)
+            out.write("]]\n")
+            write_view_table(out, data.doc, sub_tbl_id, path, start_offset, depth, options)
+        }
+    }
     #elif T.$is_type_of(Value)
     match data {
         .array(arr) => {
@@ -704,11 +1372,11 @@ fn write_typed_table_array(out: ByteBuffer, data: $T, path: Array[String], start
             each arr as item {
                 match item {
                     .table(tbl) => {
-                        if out.length > start_offset : out.write_byte('\n')
+                        if !options.compact && out.length > start_offset : out.write_byte('\n')
                         out.write("[[")
                         write_toml_path(out, path)
                         out.write("]]\n")
-                        write_toml_val_table(out, tbl, path, start_offset, depth, stack)
+                        write_toml_val_table(out, tbl, path, start_offset, depth, stack, options)
                     }
                     default => {}
                 }
@@ -725,11 +1393,11 @@ fn write_typed_table_array(out: ByteBuffer, data: $T, path: Array[String], start
             each arr as item {
                 match item {
                     Map[json.Value] as obj => {
-                        if out.length > start_offset : out.write_byte('\n')
+                        if !options.compact && out.length > start_offset : out.write_byte('\n')
                         out.write("[[")
                         write_toml_path(out, path)
                         out.write("]]\n")
-                        write_json_table(out, obj, path, start_offset, depth, stack)
+                        write_json_table(out, obj, path, start_offset, depth, stack, options)
                     }
                     default => {}
                 }
@@ -739,25 +1407,27 @@ fn write_typed_table_array(out: ByteBuffer, data: $T, path: Array[String], start
         default => {}
     }
     #elif T.$has_method(to_toml)
-    write_typed_table_array(out, data.to_toml(), path, start_offset, depth, stack)
+    write_typed_table_array(out, data.to_toml(), path, start_offset, depth, stack, options)
     #elif T.$has_method(_toml_write_table_array)
-    data._toml_write_table_array(out, path, start_offset, depth, stack)
+    data._toml_write_table_array(out, path, start_offset, depth, stack, options)
     #elif T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack)
-    write_typed_table_array(out, json.from(data), path, start_offset, depth, stack)
+    write_typed_table_array(out, json.from(data), path, start_offset, depth, stack, options)
     #end
 }
 
-fn write_typed_inline(out: ByteBuffer, data: $T, depth: uint, stack: Array[uint]) {
+fn write_typed_inline(out: ByteBuffer, data: $T, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
     #if T.$is_nullable
     if !isset(data) {
         out.write("\"\"")
         return
     }
-    write_typed_inline(out, data, depth, stack)
+    write_typed_inline(out, data, depth, stack, options, in_inline, arr_indent)
+    #elif T.$is_type_of(View)
+    write_view_inline(out, data.doc, data.index, depth, options, in_inline, arr_indent)
     #elif T.$is_type_of(Value)
-    write_toml_val_inline(out, data, depth, stack)
+    write_toml_val_inline(out, data, depth, stack, options, in_inline, arr_indent)
     #elif T.$is_type_of(json.Value)
-    write_json_inline(out, data, depth, stack)
+    write_json_inline(out, data, depth, stack, options, in_inline, arr_indent)
     #elif T.$is_type_of(Date)
     data.write_to(out)
     #elif T.$is_type_of(Time)
@@ -769,19 +1439,19 @@ fn write_typed_inline(out: ByteBuffer, data: $T, depth: uint, stack: Array[uint]
     #elif T.$is_type_of(time.DateTime)
     out.write(data.to_iso8601())
     #elif T.$has_method(to_toml)
-    write_toml_val_inline(out, data.to_toml(), depth, stack)
+    write_toml_val_inline(out, data.to_toml(), depth, stack, options, in_inline, arr_indent)
     #elif T.$has_method(to_toml_string)
-    write_toml_string(out, data.to_toml_string())
+    write_toml_string_opt(out, data.to_toml_string(), options, in_inline)
     #elif T.$has_method(to_json_string)
-    write_toml_string(out, data.to_json_string())
+    write_toml_string_opt(out, data.to_json_string(), options, in_inline)
     #elif T.$has_method(_toml_write_inline)
-    data._toml_write_inline(out, depth, stack)
+    data._toml_write_inline(out, depth, stack, options, in_inline, arr_indent)
     #elif T.$is_enum && T.$is_integer
     out.write_int_ascii(data.to(int))
     #elif T.$is_enum
-    write_toml_string(out, data.to(String))
+    write_toml_string_opt(out, data.to(String), options, in_inline)
     #elif T.$is_type_of(String)
-    write_toml_string(out, data)
+    write_toml_string_opt(out, data, options, in_inline)
     #elif T.$is_integer
     #if T.$is_signed
     out.write_int_ascii(data.to(int))
@@ -793,7 +1463,7 @@ fn write_typed_inline(out: ByteBuffer, data: $T, depth: uint, stack: Array[uint]
     #elif T.$is_bool
     out.write(data ? "true" : "false")
     #elif T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
-    write_json_inline(out, json.from(data), depth, stack)
+    write_json_inline(out, json.from(data), depth, stack, options, in_inline, arr_indent)
     #else
     if depth >= ENCODE_MAX_DEPTH {
         out.write("\"(too deep)\"")
@@ -808,60 +1478,113 @@ fn write_typed_inline(out: ByteBuffer, data: $T, depth: uint, stack: Array[uint]
     stack.append(id)
     defer stack.pop_last() _
     #end
-    out.write("{ ")
-    let first = true
+    let has_any = false
     #loop object data as prop
     #if prop.$tag("toml") != "-"
-    let emit_prop = true
+    let emit_chk = true
     #if prop.$has_tag("omitempty")
-    if is_empty_value(prop) : emit_prop = false
+    if is_empty_value(prop) : emit_chk = false
     #end
     #if prop.$type.$is_nullable
-    if !isset(prop) : emit_prop = false
+    if !isset(prop) : emit_chk = false
     #end
     #if prop.$type.$is_type_of(json.Value)
-    if prop.is_null : emit_prop = false
+    if prop.is_null : emit_chk = false
     #end
-    if emit_prop {
-        if !first : out.write(", ")
-        first = false
-        write_toml_key(out, prop.$tag("toml", prop.name))
-        out.write(" = ")
-        write_typed_inline(out, prop, depth + 1, stack)
+    if emit_chk : has_any = true
+    #end
+    #end
+    if !has_any {
+        out.write("{}")
+        return
     }
-    #end
-    #end
-    out.write(" }")
+    out.write(options.compact ? "{" : "{ ")
+    let first = true
+    if options.sort_keys {
+        let keys = Array[String]{}
+        #loop object data as prop
+        #if prop.$tag("toml") != "-"
+        let emit_s = true
+        #if prop.$has_tag("omitempty")
+        if is_empty_value(prop) : emit_s = false
+        #end
+        #if prop.$type.$is_nullable
+        if !isset(prop) : emit_s = false
+        #end
+        #if prop.$type.$is_type_of(json.Value)
+        if prop.is_null : emit_s = false
+        #end
+        if emit_s : keys.append(prop.$tag("toml", prop.name))
+        #end
+        #end
+        keys.sort()
+        each keys as target_key {
+            #loop object data as prop
+            #if prop.$tag("toml") != "-"
+            if prop.$tag("toml", prop.name) == target_key {
+                if !first : write_comma_sep(out, options)
+                first = false
+                write_toml_key(out, target_key)
+                write_assign_sep(out, options)
+                write_typed_inline(out, prop, depth + 1, stack, options, true, 0)
+            }
+            #end
+            #end
+        }
+    } else {
+        #loop object data as prop
+        #if prop.$tag("toml") != "-"
+        let emit_prop = true
+        #if prop.$has_tag("omitempty")
+        if is_empty_value(prop) : emit_prop = false
+        #end
+        #if prop.$type.$is_nullable
+        if !isset(prop) : emit_prop = false
+        #end
+        #if prop.$type.$is_type_of(json.Value)
+        if prop.is_null : emit_prop = false
+        #end
+        if emit_prop {
+            if !first : write_comma_sep(out, options)
+            first = false
+            write_toml_key(out, prop.$tag("toml", prop.name))
+            write_assign_sep(out, options)
+            write_typed_inline(out, prop, depth + 1, stack, options, true, 0)
+        }
+        #end
+        #end
+    }
+    out.write(options.compact ? "}" : " }")
     #end
 }
 
 // --- Direct container extensions for typed encoding ---
 
 extend Array[TOML_ENC_ITEM] {
-    - fn _toml_classify(depth: uint, stack: Array[uint]) TypedKind {
-        if depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
+    - fn _toml_classify(depth: uint, stack: Array[uint], options: EncodeOptions) TypedKind {
+        if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
         if this.length == 0 : return TypedKind.inline
         if stack.contains(ptr_id(this)) : return TypedKind.inline
         each this as item {
-            if classify_typed(item, depth + 1, stack) != TypedKind.table : return TypedKind.inline
+            if classify_typed(item, depth + 1, stack, options) != TypedKind.table : return TypedKind.inline
         }
         return TypedKind.table_array
     }
 
-    - fn _toml_write_table_array(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_table_array(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
         let id = ptr_id(this)
         stack.append(id)
         defer stack.pop_last() _
         each this as item {
-            if out.length > start_offset : out.write_byte('\n')
+            if !options.compact && out.length > start_offset : out.write_byte('\n')
             out.write("[[")
             write_toml_path(out, path)
             out.write("]]\n")
-            write_typed_table_body(out, item, path, start_offset, depth, stack)
+            write_typed_table_body(out, item, path, start_offset, depth, stack, options)
         }
     }
 
-    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
         if depth >= ENCODE_MAX_DEPTH {
             out.write("\"(too deep)\"")
             return
@@ -873,40 +1596,51 @@ extend Array[TOML_ENC_ITEM] {
         }
         stack.append(id)
         defer stack.pop_last() _
-        out.write_byte('[')
-        each this as item, index {
-            if index > 0 : out.write(", ")
-            write_typed_inline(out, item, depth + 1, stack)
+        if options.pretty_arrays && !in_inline && !options.compact && this.length > 0 {
+            out.write("[\n")
+            each this as item {
+                write_indent(out, arr_indent + 1)
+                write_typed_inline(out, item, depth + 1, stack, options, false, arr_indent + 1)
+                out.write(",\n")
+            }
+            write_indent(out, arr_indent)
+            out.write_byte(']')
+        } else {
+            out.write_byte('[')
+            each this as item, index {
+                if index > 0 : write_comma_sep(out, options)
+                write_typed_inline(out, item, depth + 1, stack, options, in_inline, arr_indent)
+            }
+            out.write_byte(']')
         }
-        out.write_byte(']')
     }
 }
 
 extend HashSet[TOML_ENC_SET] {
-    - fn _toml_classify(depth: uint, stack: Array[uint]) TypedKind {
-        if depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
+    - fn _toml_classify(depth: uint, stack: Array[uint], options: EncodeOptions) TypedKind {
+        if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
         if this.length == 0 : return TypedKind.inline
         if stack.contains(ptr_id(this)) : return TypedKind.inline
         each this as item {
-            if classify_typed(item, depth + 1, stack) != TypedKind.table : return TypedKind.inline
+            if classify_typed(item, depth + 1, stack, options) != TypedKind.table : return TypedKind.inline
         }
         return TypedKind.table_array
     }
 
-    - fn _toml_write_table_array(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_table_array(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
         let id = ptr_id(this)
         stack.append(id)
         defer stack.pop_last() _
         each this as item {
-            if out.length > start_offset : out.write_byte('\n')
+            if !options.compact && out.length > start_offset : out.write_byte('\n')
             out.write("[[")
             write_toml_path(out, path)
             out.write("]]\n")
-            write_typed_table_body(out, item, path, start_offset, depth, stack)
+            write_typed_table_body(out, item, path, start_offset, depth, stack, options)
         }
     }
 
-    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
         if depth >= ENCODE_MAX_DEPTH {
             out.write("\"(too deep)\"")
             return
@@ -918,42 +1652,53 @@ extend HashSet[TOML_ENC_SET] {
         }
         stack.append(id)
         defer stack.pop_last() _
-        out.write_byte('[')
-        let first = true
-        each this as item {
-            if !first : out.write(", ")
-            first = false
-            write_typed_inline(out, item, depth + 1, stack)
+        if options.pretty_arrays && !in_inline && !options.compact && this.length > 0 {
+            out.write("[\n")
+            each this as item {
+                write_indent(out, arr_indent + 1)
+                write_typed_inline(out, item, depth + 1, stack, options, false, arr_indent + 1)
+                out.write(",\n")
+            }
+            write_indent(out, arr_indent)
+            out.write_byte(']')
+        } else {
+            out.write_byte('[')
+            let first = true
+            each this as item {
+                if !first : write_comma_sep(out, options)
+                first = false
+                write_typed_inline(out, item, depth + 1, stack, options, in_inline, arr_indent)
+            }
+            out.write_byte(']')
         }
-        out.write_byte(']')
     }
 }
 
 extend Deque[TOML_ENC_DEQ] {
-    - fn _toml_classify(depth: uint, stack: Array[uint]) TypedKind {
-        if depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
+    - fn _toml_classify(depth: uint, stack: Array[uint], options: EncodeOptions) TypedKind {
+        if options.inline_tables || depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
         if this.length == 0 : return TypedKind.inline
         if stack.contains(ptr_id(this)) : return TypedKind.inline
         each this as item {
-            if classify_typed(item, depth + 1, stack) != TypedKind.table : return TypedKind.inline
+            if classify_typed(item, depth + 1, stack, options) != TypedKind.table : return TypedKind.inline
         }
         return TypedKind.table_array
     }
 
-    - fn _toml_write_table_array(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_table_array(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
         let id = ptr_id(this)
         stack.append(id)
         defer stack.pop_last() _
         each this as item {
-            if out.length > start_offset : out.write_byte('\n')
+            if !options.compact && out.length > start_offset : out.write_byte('\n')
             out.write("[[")
             write_toml_path(out, path)
             out.write("]]\n")
-            write_typed_table_body(out, item, path, start_offset, depth, stack)
+            write_typed_table_body(out, item, path, start_offset, depth, stack, options)
         }
     }
 
-    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
         if depth >= ENCODE_MAX_DEPTH {
             out.write("\"(too deep)\"")
             return
@@ -965,57 +1710,110 @@ extend Deque[TOML_ENC_DEQ] {
         }
         stack.append(id)
         defer stack.pop_last() _
-        out.write_byte('[')
-        let first = true
-        each this as item {
-            if !first : out.write(", ")
-            first = false
-            write_typed_inline(out, item, depth + 1, stack)
+        if options.pretty_arrays && !in_inline && !options.compact && this.length > 0 {
+            out.write("[\n")
+            each this as item {
+                write_indent(out, arr_indent + 1)
+                write_typed_inline(out, item, depth + 1, stack, options, false, arr_indent + 1)
+                out.write(",\n")
+            }
+            write_indent(out, arr_indent)
+            out.write_byte(']')
+        } else {
+            out.write_byte('[')
+            let first = true
+            each this as item {
+                if !first : write_comma_sep(out, options)
+                first = false
+                write_typed_inline(out, item, depth + 1, stack, options, in_inline, arr_indent)
+            }
+            out.write_byte(']')
         }
-        out.write_byte(']')
     }
 }
 
 extend HashMap[TOML_ENC_KEY, TOML_ENC_VAL] {
     #if TOML_ENC_KEY.$is_type_of(String) || (TOML_ENC_KEY.$is_integer && !TOML_ENC_KEY.$is_enum)
-    - fn _toml_classify(depth: uint, stack: Array[uint]) TypedKind {
+    - fn _toml_classify(depth: uint, stack: Array[uint], options: EncodeOptions) TypedKind {
         if depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
+        if depth > 0 && options.inline_tables : return TypedKind.inline
         if stack.contains(ptr_id(this)) : return TypedKind.inline
         return TypedKind.table
     }
 
-    - fn _toml_write_table_body(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_table_body(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
         let id = ptr_id(this)
         if stack.contains(id) : return
         stack.append(id)
         defer stack.pop_last() _
 
+        if options.sort_keys {
+            let entries = Array[SortKeyEntry[TOML_ENC_KEY]]{}
+            each this as _, key {
+                #if TOML_ENC_KEY.$is_type_of(String)
+                entries.append(SortKeyEntry[TOML_ENC_KEY] { text: key, key: key })
+                #else
+                entries.append(SortKeyEntry[TOML_ENC_KEY] { text: key.to_string(), key: key })
+                #end
+            }
+            entries.sort(fn(a: SortKeyEntry[TOML_ENC_KEY], b: SortKeyEntry[TOML_ENC_KEY]) bool {
+                return a.text > b.text
+            })
+            each entries as e {
+                let item = this.get(e.key) ! continue
+                if classify_typed(item, depth + 1, stack, options) == TypedKind.inline {
+                    write_toml_key(out, e.text)
+                    write_assign_sep(out, options)
+                    write_typed_inline(out, item, depth + 1, stack, options, false, 0)
+                    out.write_byte('\n')
+                }
+            }
+            each entries as e {
+                let item = this.get(e.key) ! continue
+                let k = classify_typed(item, depth + 1, stack, options)
+                if k == TypedKind.table {
+                    path.append(e.text)
+                    if !options.compact && out.length > start_offset : out.write_byte('\n')
+                    out.write_byte('[')
+                    write_toml_path(out, path)
+                    out.write("]\n")
+                    write_typed_table_body(out, item, path, start_offset, depth + 1, stack, options)
+                    path.pop_last() _
+                } else if k == TypedKind.table_array {
+                    path.append(e.text)
+                    write_typed_table_array(out, item, path, start_offset, depth + 1, stack, options)
+                    path.pop_last() _
+                }
+            }
+            return
+        }
+
         each this as item, key {
-            let k = classify_typed(item, depth + 1, stack)
+            let k = classify_typed(item, depth + 1, stack, options)
             if k == TypedKind.inline {
                 #if TOML_ENC_KEY.$is_type_of(String)
                 write_toml_key(out, key)
                 #else
                 write_toml_key(out, key.to_string())
                 #end
-                out.write(" = ")
-                write_typed_inline(out, item, depth + 1, stack)
+                write_assign_sep(out, options)
+                write_typed_inline(out, item, depth + 1, stack, options, false, 0)
                 out.write_byte('\n')
             }
         }
         each this as item, key {
-            let k = classify_typed(item, depth + 1, stack)
+            let k = classify_typed(item, depth + 1, stack, options)
             if k == TypedKind.table {
                 #if TOML_ENC_KEY.$is_type_of(String)
                 path.append(key)
                 #else
                 path.append(key.to_string())
                 #end
-                if out.length > start_offset : out.write_byte('\n')
+                if !options.compact && out.length > start_offset : out.write_byte('\n')
                 out.write_byte('[')
                 write_toml_path(out, path)
                 out.write("]\n")
-                write_typed_table_body(out, item, path, start_offset, depth + 1, stack)
+                write_typed_table_body(out, item, path, start_offset, depth + 1, stack, options)
                 path.pop_last() _
             } else if k == TypedKind.table_array {
                 #if TOML_ENC_KEY.$is_type_of(String)
@@ -1023,13 +1821,13 @@ extend HashMap[TOML_ENC_KEY, TOML_ENC_VAL] {
                 #else
                 path.append(key.to_string())
                 #end
-                write_typed_table_array(out, item, path, start_offset, depth + 1, stack)
+                write_typed_table_array(out, item, path, start_offset, depth + 1, stack, options)
                 path.pop_last() _
             }
         }
     }
 
-    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
         if depth >= ENCODE_MAX_DEPTH {
             out.write("\"(too deep)\"")
             return
@@ -1041,65 +1839,141 @@ extend HashMap[TOML_ENC_KEY, TOML_ENC_VAL] {
         }
         stack.append(id)
         defer stack.pop_last() _
-        out.write("{ ")
-        let first = true
-        each this as item, key {
-            if classify_typed(item, depth + 1, stack) == TypedKind.skip : continue
-            if !first : out.write(", ")
-            first = false
-            #if TOML_ENC_KEY.$is_type_of(String)
-            write_toml_key(out, key)
-            #else
-            write_toml_key(out, key.to_string())
-            #end
-            out.write(" = ")
-            write_typed_inline(out, item, depth + 1, stack)
+        let has_any = false
+        each this as item {
+            if classify_typed(item, depth + 1, stack, options) != TypedKind.skip {
+                has_any = true
+                break
+            }
         }
-        out.write(" }")
+        if !has_any {
+            out.write("{}")
+            return
+        }
+        out.write(options.compact ? "{" : "{ ")
+        let first = true
+        if options.sort_keys {
+            let entries = Array[SortKeyEntry[TOML_ENC_KEY]]{}
+            each this as item, key {
+                if classify_typed(item, depth + 1, stack, options) == TypedKind.skip : continue
+                #if TOML_ENC_KEY.$is_type_of(String)
+                entries.append(SortKeyEntry[TOML_ENC_KEY] { text: key, key: key })
+                #else
+                entries.append(SortKeyEntry[TOML_ENC_KEY] { text: key.to_string(), key: key })
+                #end
+            }
+            entries.sort(fn(a: SortKeyEntry[TOML_ENC_KEY], b: SortKeyEntry[TOML_ENC_KEY]) bool {
+                return a.text > b.text
+            })
+            each entries as e {
+                let item = this.get(e.key) ! continue
+                if !first : write_comma_sep(out, options)
+                first = false
+                write_toml_key(out, e.text)
+                write_assign_sep(out, options)
+                write_typed_inline(out, item, depth + 1, stack, options, true, 0)
+            }
+        } else {
+            each this as item, key {
+                if classify_typed(item, depth + 1, stack, options) == TypedKind.skip : continue
+                if !first : write_comma_sep(out, options)
+                first = false
+                #if TOML_ENC_KEY.$is_type_of(String)
+                write_toml_key(out, key)
+                #else
+                write_toml_key(out, key.to_string())
+                #end
+                write_assign_sep(out, options)
+                write_typed_inline(out, item, depth + 1, stack, options, true, 0)
+            }
+        }
+        out.write(options.compact ? "}" : " }")
     }
     #end
 }
 
 extend FlatMap[TOML_ENC_FKEY, TOML_ENC_FVAL] {
     #if TOML_ENC_FKEY.$is_type_of(String) || (TOML_ENC_FKEY.$is_integer && !TOML_ENC_FKEY.$is_enum)
-    - fn _toml_classify(depth: uint, stack: Array[uint]) TypedKind {
+    - fn _toml_classify(depth: uint, stack: Array[uint], options: EncodeOptions) TypedKind {
         if depth >= ENCODE_MAX_DEPTH : return TypedKind.inline
+        if depth > 0 && options.inline_tables : return TypedKind.inline
         if stack.contains(ptr_id(this)) : return TypedKind.inline
         return TypedKind.table
     }
 
-    - fn _toml_write_table_body(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_table_body(out: ByteBuffer, path: Array[String], start_offset: uint, depth: uint, stack: Array[uint], options: EncodeOptions) {
         let id = ptr_id(this)
         if stack.contains(id) : return
         stack.append(id)
         defer stack.pop_last() _
 
+        if options.sort_keys {
+            let entries = Array[SortKeyEntry[TOML_ENC_FKEY]]{}
+            each this as _, key {
+                #if TOML_ENC_FKEY.$is_type_of(String)
+                entries.append(SortKeyEntry[TOML_ENC_FKEY] { text: key, key: key })
+                #else
+                entries.append(SortKeyEntry[TOML_ENC_FKEY] { text: key.to_string(), key: key })
+                #end
+            }
+            entries.sort(fn(a: SortKeyEntry[TOML_ENC_FKEY], b: SortKeyEntry[TOML_ENC_FKEY]) bool {
+                return a.text > b.text
+            })
+            each entries as e {
+                let item = this.get(e.key) ! continue
+                if classify_typed(item, depth + 1, stack, options) == TypedKind.inline {
+                    write_toml_key(out, e.text)
+                    write_assign_sep(out, options)
+                    write_typed_inline(out, item, depth + 1, stack, options, false, 0)
+                    out.write_byte('\n')
+                }
+            }
+            each entries as e {
+                let item = this.get(e.key) ! continue
+                let k = classify_typed(item, depth + 1, stack, options)
+                if k == TypedKind.table {
+                    path.append(e.text)
+                    if !options.compact && out.length > start_offset : out.write_byte('\n')
+                    out.write_byte('[')
+                    write_toml_path(out, path)
+                    out.write("]\n")
+                    write_typed_table_body(out, item, path, start_offset, depth + 1, stack, options)
+                    path.pop_last() _
+                } else if k == TypedKind.table_array {
+                    path.append(e.text)
+                    write_typed_table_array(out, item, path, start_offset, depth + 1, stack, options)
+                    path.pop_last() _
+                }
+            }
+            return
+        }
+
         each this as item, key {
-            let k = classify_typed(item, depth + 1, stack)
+            let k = classify_typed(item, depth + 1, stack, options)
             if k == TypedKind.inline {
                 #if TOML_ENC_FKEY.$is_type_of(String)
                 write_toml_key(out, key)
                 #else
                 write_toml_key(out, key.to_string())
                 #end
-                out.write(" = ")
-                write_typed_inline(out, item, depth + 1, stack)
+                write_assign_sep(out, options)
+                write_typed_inline(out, item, depth + 1, stack, options, false, 0)
                 out.write_byte('\n')
             }
         }
         each this as item, key {
-            let k = classify_typed(item, depth + 1, stack)
+            let k = classify_typed(item, depth + 1, stack, options)
             if k == TypedKind.table {
                 #if TOML_ENC_FKEY.$is_type_of(String)
                 path.append(key)
                 #else
                 path.append(key.to_string())
                 #end
-                if out.length > start_offset : out.write_byte('\n')
+                if !options.compact && out.length > start_offset : out.write_byte('\n')
                 out.write_byte('[')
                 write_toml_path(out, path)
                 out.write("]\n")
-                write_typed_table_body(out, item, path, start_offset, depth + 1, stack)
+                write_typed_table_body(out, item, path, start_offset, depth + 1, stack, options)
                 path.pop_last() _
             } else if k == TypedKind.table_array {
                 #if TOML_ENC_FKEY.$is_type_of(String)
@@ -1107,13 +1981,13 @@ extend FlatMap[TOML_ENC_FKEY, TOML_ENC_FVAL] {
                 #else
                 path.append(key.to_string())
                 #end
-                write_typed_table_array(out, item, path, start_offset, depth + 1, stack)
+                write_typed_table_array(out, item, path, start_offset, depth + 1, stack, options)
                 path.pop_last() _
             }
         }
     }
 
-    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn _toml_write_inline(out: ByteBuffer, depth: uint, stack: Array[uint], options: EncodeOptions, in_inline: bool, arr_indent: uint) {
         if depth >= ENCODE_MAX_DEPTH {
             out.write("\"(too deep)\"")
             return
@@ -1125,21 +1999,55 @@ extend FlatMap[TOML_ENC_FKEY, TOML_ENC_FVAL] {
         }
         stack.append(id)
         defer stack.pop_last() _
-        out.write("{ ")
-        let first = true
-        each this as item, key {
-            if classify_typed(item, depth + 1, stack) == TypedKind.skip : continue
-            if !first : out.write(", ")
-            first = false
-            #if TOML_ENC_FKEY.$is_type_of(String)
-            write_toml_key(out, key)
-            #else
-            write_toml_key(out, key.to_string())
-            #end
-            out.write(" = ")
-            write_typed_inline(out, item, depth + 1, stack)
+        let has_any = false
+        each this as item {
+            if classify_typed(item, depth + 1, stack, options) != TypedKind.skip {
+                has_any = true
+                break
+            }
         }
-        out.write(" }")
+        if !has_any {
+            out.write("{}")
+            return
+        }
+        out.write(options.compact ? "{" : "{ ")
+        let first = true
+        if options.sort_keys {
+            let entries = Array[SortKeyEntry[TOML_ENC_FKEY]]{}
+            each this as item, key {
+                if classify_typed(item, depth + 1, stack, options) == TypedKind.skip : continue
+                #if TOML_ENC_FKEY.$is_type_of(String)
+                entries.append(SortKeyEntry[TOML_ENC_FKEY] { text: key, key: key })
+                #else
+                entries.append(SortKeyEntry[TOML_ENC_FKEY] { text: key.to_string(), key: key })
+                #end
+            }
+            entries.sort(fn(a: SortKeyEntry[TOML_ENC_FKEY], b: SortKeyEntry[TOML_ENC_FKEY]) bool {
+                return a.text > b.text
+            })
+            each entries as e {
+                let item = this.get(e.key) ! continue
+                if !first : write_comma_sep(out, options)
+                first = false
+                write_toml_key(out, e.text)
+                write_assign_sep(out, options)
+                write_typed_inline(out, item, depth + 1, stack, options, true, 0)
+            }
+        } else {
+            each this as item, key {
+                if classify_typed(item, depth + 1, stack, options) == TypedKind.skip : continue
+                if !first : write_comma_sep(out, options)
+                first = false
+                #if TOML_ENC_FKEY.$is_type_of(String)
+                write_toml_key(out, key)
+                #else
+                write_toml_key(out, key.to_string())
+                #end
+                write_assign_sep(out, options)
+                write_typed_inline(out, item, depth + 1, stack, options, true, 0)
+            }
+        }
+        out.write(options.compact ? "}" : " }")
     }
     #end
 }

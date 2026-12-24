@@ -1,5 +1,7 @@
 use valk.io
 
+- type ErrorSourceBytes (local &[u8])
+
 /// Thrown when text is not TOML.
 ///
 /// - `syntax(message, line, column)`: the text does not read as TOML or exceeds a parser limit.
@@ -40,6 +42,39 @@ use valk.io
     + fn to_string() String $auto {
         return this.message
     }
+
+    /// Formats this error with a source code snippet showing the offending line, caret, and optional context lines.
+    + fn format_snippet(source: String | local &[u8], context_lines: uint (1)) String {
+        let out = ByteBuffer.new(128)
+        match source {
+            String as s => write_error_snippet(out, this.message, this.line, this.column, s.view(0, s.bytes), context_lines)
+            ErrorSourceBytes as b => write_error_snippet(out, this.message, this.line, this.column, b, context_lines)
+        }
+        return out.into_string()
+    }
+
+    /// Writes a formatted error snippet directly to `out` and returns the bytes written.
+    + fn format_snippet_into(source: String | local &[u8], out: io.Writer, context_lines: uint (1)) uint !io.IoError {
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                match source {
+                    String as s => write_error_snippet(buf, this.message, this.line, this.column, s.view(0, s.bytes), context_lines)
+                    ErrorSourceBytes as b => write_error_snippet(buf, this.message, this.line, this.column, b, context_lines)
+                }
+                return buf.length - before
+            }
+            default => {
+                let buf = ByteBuffer.new(128)
+                match source {
+                    String as s => write_error_snippet(buf, this.message, this.line, this.column, s.view(0, s.bytes), context_lines)
+                    ErrorSourceBytes as b => write_error_snippet(buf, this.message, this.line, this.column, b, context_lines)
+                }
+                io.write_all(out, buf.view(0, buf.length)) !>
+                return buf.length
+            }
+        }
+    }
 }
 
 /// Thrown when reading TOML from a file or `io.Reader` fails.
@@ -73,5 +108,88 @@ use valk.io
 
     + fn to_string() String $auto {
         return this.message
+    }
+
+    /// Formats this error with a source snippet when line/column info is available.
+    + fn format_snippet(source: String | local &[u8], context_lines: uint (1)) String {
+        match this {
+            .toml(err) => return err.format_snippet(source, context_lines)
+            .io(_) => return "error: " + this.message
+        }
+    }
+}
+
+fn decimal_digits(n: uint) uint {
+    let v = n
+    let d: uint = 1
+    while v >= 10 {
+        v /= 10
+        d++
+    }
+    return d
+}
+
+fn write_spaces(out: ByteBuffer, count: uint) {
+    let i: uint = 0
+    while i < count {
+        out.write_byte(' ')
+        i++
+    }
+}
+
+fn write_error_snippet(out: ByteBuffer, msg: String, line: uint, column: uint, source: local &[u8], context_lines: uint) {
+    out.write("error: ")
+    out.write(msg)
+    if line == 0 {
+        return
+    }
+    out.write(" (line ")
+    out.write_uint_ascii(line)
+    if column > 0 {
+        out.write(", column ")
+        out.write_uint_ascii(column)
+    }
+    out.write(")")
+    if source.length == 0 : return
+
+    let start_line: uint = line > context_lines ? line - context_lines : 1
+    let end_line: uint = line + context_lines
+    let gutter = decimal_digits(end_line)
+
+    let cur_line: uint = 1
+    let pos: uint = 0
+    while cur_line <= end_line && pos <= source.length {
+        let line_start = pos
+        while pos < source.length && source[pos] != '\n' : pos++
+        let line_end = pos
+        if line_end > line_start && source[line_end - 1] == '\r' : line_end--
+        let has_nl = pos < source.length && source[pos] == '\n'
+        if has_nl : pos++
+
+        if cur_line >= start_line {
+            out.write_byte('\n')
+            let d = decimal_digits(cur_line)
+            write_spaces(out, gutter - d + 1)
+            out.write_uint_ascii(cur_line)
+            out.write(" | ")
+            if line_end > line_start : out.write(source.view(line_start, line_end - line_start))
+
+            if cur_line == line && column > 0 {
+                out.write_byte('\n')
+                write_spaces(out, gutter + 1)
+                out.write(" | ")
+                let line_len = line_end - line_start
+                let caret_offset = column - 1
+                let i: uint = 0
+                while i < caret_offset {
+                    if i < line_len && source[line_start + i] == '\t' : out.write_byte('\t')
+                    else : out.write_byte(' ')
+                    i++
+                }
+                out.write_byte('^')
+            }
+        }
+        cur_line++
+        if !has_nl : break
     }
 }

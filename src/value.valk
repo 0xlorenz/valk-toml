@@ -1,5 +1,7 @@
 use valk.json
 
+- type PathInputBytes (local &[u8])
+
 /// A lossless TOML value that preserves native TOML dates and times alongside strings,
 /// integers, floats, booleans, arrays, and tables.
 ///
@@ -17,6 +19,24 @@ use valk.json
     offset_datetime(OffsetDateTime)
     array(Array[Value])
     table(Map[Value])
+
+    /// Creates an empty TOML table value.
+    + static fn new_table() Value {
+        return .table(Map[Value]{})
+    }
+
+    /// Creates an empty TOML array value.
+    + static fn new_array() Value {
+        return .array(Array[Value]{})
+    }
+
+    /// Converts a `json.Value` into a `toml.Value`.
+    ///
+    /// Null keys inside JSON objects are omitted (matching `encode`), and null items inside
+    /// arrays or at root become `""`.
+    + static fn from_json(value: json.Value) Value {
+        return json_to_toml_value(value, 0)
+    }
 
     + get is_string: bool { return this is .string }
     + get is_int: bool { return this is .int }
@@ -116,12 +136,149 @@ use valk.json
         }
     }
 
+    /// Returns the keys of a table in insertion order, or an empty array if not a table.
+    + fn keys() Array[String] {
+        let out = Array[String]{}
+        match this {
+            .table(t) => {
+                each t as _, k {
+                    out.append(k)
+                }
+            }
+            default => {}
+        }
+        return out
+    }
+
+    /// Sets `key` to `value` on a table value. Throws `.type` if this value is not a table.
+    + fn set(key: String, value: Value) !Error {
+        match this {
+            .table(t) => t.set(key, value)
+            default => throw .type("Cannot set key '" + key + "' on a non-table TOML value")
+        }
+    }
+
+    /// Removes `key` from a table value and returns its previous value, or `null` if absent.
+    + fn remove(key: String) ?Value {
+        match this {
+            .table(t) => {
+                let prev = t.get(key) ! return null
+                t.remove(key)
+                return prev
+            }
+            default => return null
+        }
+    }
+
     /// Looks up item `index` in an array value.
     + fn at(index: uint) Value !LookupError {
         match this {
             .array(a) => return a.get(index) !>
             default => throw .missing
         }
+    }
+
+    /// Appends `value` to an array value. Throws `.type` if this value is not an array.
+    + fn push(value: Value) !Error {
+        match this {
+            .array(a) => a.append(value)
+            default => throw .type("Cannot push item to a non-array TOML value")
+        }
+    }
+
+    /// Replaces item at `index` in an array value. Throws `.type` if not an array or out of bounds.
+    + fn set_at(index: uint, value: Value) !Error {
+        match this {
+            .array(a) => {
+                if index >= a.length : throw .type("Array index " + index + " is out of bounds")
+                a.set(index, value) ! throw .type("Array index " + index + " is out of bounds")
+            }
+            default => throw .type("Cannot set array index on a non-array TOML value")
+        }
+    }
+
+    /// Looks up a TOML dotted key path (such as `"server.tls.enabled"` or `"a.\"b.c\".d"`).
+    + fn get_path(path: String | local &[u8]) Value !LookupError {
+        match path {
+            String as s => return value_get_path_bytes(this, s.view(0, s.bytes)) !>
+            PathInputBytes as b => return value_get_path_bytes(this, b) !>
+        }
+    }
+
+    /// Returns whether the TOML dotted key path exists inside this value.
+    + fn has_path(path: String | local &[u8]) bool {
+        this.get_path(path) ! return false
+        return true
+    }
+
+    /// Sets a value at a TOML dotted key path, creating intermediate tables automatically.
+    ///
+    /// Throws `.syntax` if `path` is not a valid TOML key path, or `.type` if any intermediate
+    /// segment is not a table.
+    + fn set_path(path: String | local &[u8], value: Value) !Error {
+        let segments = match path : Array[String] {
+            String as s => parse_dotted_path_bytes(s.view(0, s.bytes)) !>
+            PathInputBytes as b => parse_dotted_path_bytes(b) !>
+        }
+        let cur = this
+        let i: uint = 0
+        while i + 1 < segments.length {
+            let seg = segments.get(i) ! ""
+            match cur {
+                .table(t) => {
+                    let next = t.get(seg) ! {
+                        let sub = Value.new_table()
+                        t.set(seg, sub)
+                        cur = sub
+                        i++
+                        continue
+                    }
+                    if !next.is_table {
+                        throw .type("'" + join_path(segments, i + 1) + "' is not a table")
+                    }
+                    cur = next
+                }
+                default => throw .type("Cannot set path '" + join_path(segments, i + 1) + "' on a non-table TOML value")
+            }
+            i++
+        }
+        let last = segments.get(segments.length - 1) ! ""
+        cur.set(last, value) !>
+    }
+
+    /// Removes the key at a TOML dotted key path and returns its previous value, or `null` if absent.
+    + fn remove_path(path: String | local &[u8]) ?Value {
+        let segments = match path : Array[String] {
+            String as s => parse_dotted_path_bytes(s.view(0, s.bytes)) ! return null
+            PathInputBytes as b => parse_dotted_path_bytes(b) ! return null
+        }
+        let cur = this
+        let i: uint = 0
+        while i + 1 < segments.length {
+            let seg = segments.get(i) ! return null
+            cur = cur.get(seg) ! return null
+            i++
+        }
+        let last = segments.get(segments.length - 1) ! return null
+        return cur.remove(last)
+    }
+
+    /// Deep-merges `other` (a table) into `this` (a table).
+    ///
+    /// Nested tables are merged recursively; all other values from `other` replace existing
+    /// entries in `this` (cloned to avoid aliasing).
+    + fn merge(other: Value) !Error {
+        merge_toml_values(this, other, 0) !>
+    }
+
+    /// Returns a deep copy of this value (tables and arrays are recursively cloned).
+    + fn clone() Value {
+        return clone_toml_value(this, 0)
+    }
+
+    /// Structural equality across all TOML value types.
+    + fn equals(other: Value) bool $eq {
+        return toml_values_equal(this, other, 0)
     }
 
     /// Returns the number of entries in a table, items in an array, bytes in a string, or `0`.
@@ -147,8 +304,207 @@ use valk.json
     }
 
     /// Encodes this value back to TOML text.
-    + fn encode() String {
-        return encode_value(this)
+    + fn encode(options: EncodeOptions (.{})) String {
+        return encode_value(this, options)
+    }
+}
+
+fn is_simple_dotted_path(bytes: local &[u8]) bool {
+    if bytes.length == 0 : return false
+    let i: uint = 0
+    let seg_len: uint = 0
+    while i < bytes.length {
+        let ch = bytes[i++]
+        if ch == '.' {
+            if seg_len == 0 : return false
+            seg_len = 0
+            continue
+        }
+        if !is_bare_key_byte(ch) : return false
+        seg_len++
+    }
+    return seg_len > 0
+}
+
+fn parse_dotted_path_bytes(bytes: local &[u8]) Array[String] !Error {
+    if bytes.length == 0 : throw .syntax("Expected a key path", 1, 1)
+    let r = Reader[PathInputBytes] { source: bytes, length: bytes.length }
+    let path = r.read_key_path() !>
+    r.skip_spaces()
+    if !r.done() : r.fail("Unexpected trailing characters in key path")
+    return path
+}
+
+fn value_get_path_bytes(root: Value, bytes: local &[u8]) Value !LookupError {
+    if is_simple_dotted_path(bytes) {
+        let cur = root
+        let start: uint = 0
+        let i: uint = 0
+        while i <= bytes.length {
+            if i == bytes.length || bytes[i] == '.' {
+                let seg = bytes.view(start, i - start)
+                match cur {
+                    .table(t) => cur = t.get(seg) !>
+                    default => throw .missing
+                }
+                start = i + 1
+            }
+            i++
+        }
+        return cur
+    }
+    let segments = parse_dotted_path_bytes(bytes) ! throw .missing
+    let cur = root
+    each segments as seg {
+        cur = cur.get(seg) !>
+    }
+    return cur
+}
+
+fn clone_toml_value(v: Value, depth: uint) Value {
+    if depth >= ENCODE_MAX_DEPTH : return .string("(too deep)")
+    match v {
+        .array(arr) => {
+            let out = Array[Value]{}
+            each arr as item {
+                out.append(clone_toml_value(item, depth + 1))
+            }
+            return .array(out)
+        }
+        .table(tbl) => {
+            let out = Map[Value]{}
+            each tbl as item, key {
+                out.set(key, clone_toml_value(item, depth + 1))
+            }
+            return .table(out)
+        }
+        default => return v
+    }
+}
+
+fn merge_toml_values(target: Value, other: Value, depth: uint) !Error {
+    if depth >= ENCODE_MAX_DEPTH : throw .type("TOML merge exceeds maximum nesting depth")
+    let dst = target.as_table() ! throw .type("TOML merge requires both values to be tables")
+    let src = other.as_table() ! throw .type("TOML merge requires both values to be tables")
+    each src as val, key {
+        let existing = dst.get(key) ! {
+            dst.set(key, clone_toml_value(val, depth + 1))
+            continue
+        }
+        if existing.is_table && val.is_table {
+            merge_toml_values(existing, val, depth + 1) !>
+        } else {
+            dst.set(key, clone_toml_value(val, depth + 1))
+        }
+    }
+}
+
+fn toml_values_equal(a: Value, b: Value, depth: uint) bool {
+    if depth >= ENCODE_MAX_DEPTH : return false
+    match a {
+        .string(sa) => {
+            match b {
+                .string(sb) => return sa == sb
+                default => return false
+            }
+        }
+        .int(na) => {
+            match b {
+                .int(nb) => return na == nb
+                default => return false
+            }
+        }
+        .float(fa) => {
+            match b {
+                .float(fb) => return fa == fb || (fa != fa && fb != fb)
+                default => return false
+            }
+        }
+        .bool(ba) => {
+            match b {
+                .bool(bb) => return ba == bb
+                default => return false
+            }
+        }
+        .date(da) => {
+            match b {
+                .date(db) => return da == db
+                default => return false
+            }
+        }
+        .time(ta) => {
+            match b {
+                .time(tb) => return ta == tb
+                default => return false
+            }
+        }
+        .local_datetime(la) => {
+            match b {
+                .local_datetime(lb) => return la == lb
+                default => return false
+            }
+        }
+        .offset_datetime(oa) => {
+            match b {
+                .offset_datetime(ob) => return oa == ob
+                default => return false
+            }
+        }
+        .array(aa) => {
+            match b {
+                .array(ab) => {
+                    if aa.length != ab.length : return false
+                    let i: uint = 0
+                    while i < aa.length {
+                        let va = aa.get(i) ! return false
+                        let vb = ab.get(i) ! return false
+                        if !toml_values_equal(va, vb, depth + 1) : return false
+                        i++
+                    }
+                    return true
+                }
+                default => return false
+            }
+        }
+        .table(ta) => {
+            match b {
+                .table(tb) => {
+                    if ta.length != tb.length : return false
+                    each ta as va, key {
+                        let vb = tb.get(key) ! return false
+                        if !toml_values_equal(va, vb, depth + 1) : return false
+                    }
+                    return true
+                }
+                default => return false
+            }
+        }
+    }
+}
+
+fn json_to_toml_value(v: json.Value, depth: uint) Value {
+    if depth >= ENCODE_MAX_DEPTH : return .string("(too deep)")
+    match v {
+        String as s => return .string(s)
+        int as n => return .int(n)
+        float as f => return .float(f)
+        bool as b => return .bool(b)
+        Array[json.Value] as arr => {
+            let out = Array[Value]{}
+            each arr as item {
+                out.append(json_to_toml_value(item, depth + 1))
+            }
+            return .array(out)
+        }
+        Map[json.Value] as obj => {
+            let out = Map[Value]{}
+            each obj as item, key {
+                if item.is_null : continue
+                out.set(key, json_to_toml_value(item, depth + 1))
+            }
+            return .table(out)
+        }
+        default => return .string("")
     }
 }
 

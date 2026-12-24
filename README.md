@@ -4,7 +4,7 @@ TOML 1.1 (and strict 1.0) for [Valk](https://valk-lang.dev): ergonomic high-leve
 decoding/encoding alongside zero-copy, streaming, allocation-light performance APIs. Purely
 written in Valk with zero `@unsafe` and no external dependencies.
 
-Requires Valk 0.10.1 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -58,6 +58,7 @@ class Server {
 - `` `toml: "name"` `` or `$tag(toml: "name")`: maps the field to a different TOML key.
 - `` `toml: "-"` `` or `$tag(toml: "-")`: skips the field on encode and fills its default value on decode.
 - `$tag(omitempty)` (or `` `toml: "name", omitempty` ``): omits zero, empty, or null values on encode, and allows missing keys on decode when the field has a default value.
+- `$tag(default)`: allows missing keys on decode using the field's default value without omitting on encode.
 
 Custom types can implement public TOML hooks:
 - `to_toml() toml.Value` / `static from_toml(value: toml.Value) SELF !toml.Error`
@@ -70,14 +71,21 @@ and integer keys), `HashSet`, `Deque`, and integer- or string-backed `enum` type
 ### Dynamic & lossless documents
 
 - **JSON-compatible**: `toml.decode(text)` returns a `json.Value` (dates/times stay as their
-  original text), and `toml.encode(document)` writes one back out.
+  original text), and `toml.encode(document)` writes one back out. `toml.Value.from_json(jv)`
+  and `val.to_json()` convert between `json.Value` and `toml.Value`.
 - **Lossless TOML**: `toml.parse(text)` returns a `toml.Value` preserving native `toml.Date`,
   `toml.Time`, `toml.LocalDateTime`, and `toml.OffsetDateTime` values alongside strings,
-  integers, floats, booleans, arrays, and tables. `toml.encode_value(value)` writes dates and
-  times back unquoted.
-- **Files & streams**: `decode_file`, `decode_file_to`, `parse_file`, `decode_reader`,
-  `decode_reader_to`, and `parse_reader` stream with bounded `max_bytes` enforcement and return
-  a `toml.ReadError` (`.io(io.IoError)` or `.toml(toml.Error)`).
+  integers, floats, booleans, arrays, and tables. Supports dotted path lookup and mutation
+  (`get_path`, `has_path`, `set_path`, `remove_path`), table/array mutation (`set`, `remove`,
+  `push`, `set_at`), deep `merge`, `clone`, and structural `==`. `toml.encode_value(value)`
+  writes dates and times back unquoted.
+- **Formatting options**: Pass `toml.EncodeOptions` (`sort_keys`, `compact`, `inline_tables`,
+  `multiline_strings`, `pretty_arrays`) to any `encode*` or `write_file*` function.
+- **Files & streams**: `decode_file`, `decode_file_to`, `parse_file`, `read_file`,
+  `decode_reader`, `decode_reader_to`, `parse_reader`, and `read_reader` stream with bounded
+  `max_bytes` enforcement and return a `toml.ReadError` (`.io(io.IoError)` or
+  `.toml(toml.Error)`). Write files directly with `write_file`, `write_file_of`, and
+  `write_file_value`.
 
 ## High-performance APIs
 
@@ -86,17 +94,22 @@ Alongside the simple `String` APIs, `valk-toml` provides safe, allocation-light 
 - **Zero-copy `local &[u8]` inputs**: `decode`, `decode_to`, `parse`, `read`, `validate`, and
   `Scanner.new` all accept `String` or borrowed `local &[u8]` (`ByteBuffer`, byte slices).
 - **Zero-copy `View`**: `toml.read(text)` parses into a compact flat-arena `View` with no
-  `json.Value` boxing, no `HashMap` allocations for small tables, and zero-copy slicing for
-  unescaped strings on `String` inputs:
+  `json.Value` boxing, no `HashMap` allocations for small tables, zero-copy slicing for
+  unescaped strings on `String` inputs, zero-allocation dotted path lookup (`get_path`,
+  `has_path`), callback iteration (`each_entry`, `each_item`), and direct encoding
+  (`view.encode`, `view.encode_into`):
   ```rust
   let view = toml.read(text) ! panic(E.message)
-  let port = view["server"]["port"].int
+  let port = view.get_path("server.port").int
   let host = view["server"]["host"].string
   ```
+- **Reusable handles**: `toml.Parser` and `toml.Encoder` retain internal scratch buffers and
+  configuration across calls with `reset()`.
 - **Fast validation**: `toml.validate(text)` validates UTF-8, TOML syntax, duplicate
   keys/tables, and DoS limits without materializing value trees.
 - **Streaming `Scanner`**: `toml.Scanner.new(text)` is a zero-copy pull-parser yielding
-  `toml.Event` tokens in O(depth) memory without allocating a document tree.
+  `toml.Event` tokens in O(depth) memory without allocating a document tree, with `reset()`,
+  `reuse(text)`, and `skip_value()`.
 - **Streaming & buffer-reusing encoders**:
   - `encode_into(value, writer)` / `encode_of_into(value, writer)` / `encode_value_into(value, writer)` write directly into `ByteBuffer` or any `io.Writer`.
   - `encode_in(value, out_slice)` / `encode_of_in(value, out_slice)` / `encode_value_in(value, out_slice)` encode into a caller-provided `local mut &[u8]` buffer.
@@ -106,10 +119,18 @@ Alongside the simple `String` APIs, `valk-toml` provides safe, allocation-light 
 
 ## Native dates and times
 
-- `toml.Date` (`YYYY-MM-DD`)
-- `toml.Time` (`HH:MM:SS[.fffffffff]`, including leap second `60` and nanosecond precision)
-- `toml.LocalDateTime` (`YYYY-MM-DDTHH:MM:SS[.fffffffff]`)
-- `toml.OffsetDateTime` (`YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|±HH:MM)`)
+- `toml.Date` (`YYYY-MM-DD`) — with ordering (`<`, `<=`, `>`, `>=`, `compare`), `unix_seconds`,
+  `from_unix_seconds`, `from_datetime`, `is_leap_year`, `day_of_year`, `day_of_week`, and
+  zero-alloc `format_in` / `format_into`.
+- `toml.Time` (`HH:MM:SS[.fffffffff]`, including leap second `60` and nanosecond precision) —
+  with ordering, `total_seconds`, `total_nanoseconds`, `from_datetime`, and `format_in` /
+  `format_into`.
+- `toml.LocalDateTime` (`YYYY-MM-DDTHH:MM:SS[.fffffffff]`) — with ordering, `unix_seconds`,
+  `unix_millis`, `from_unix_seconds`, `with_offset`, `from_datetime`, and `format_in` /
+  `format_into`.
+- `toml.OffsetDateTime` (`YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|±HH:MM)`) — with UTC-instant
+  ordering, `same_instant`, `to_utc`, `to_offset`, `unix_seconds`, `unix_millis`,
+  `from_unix_seconds`, `from_datetime`, and `format_in` / `format_into`.
 - `time.DateTime`: accepts TOML `Date` (midnight UTC), `LocalDateTime` (treated as UTC), and
   `OffsetDateTime` (converted to UTC; leap second `60` is clamped to `59` since `time.DateTime`
   does not represent leap seconds), and encodes as ISO-8601 UTC.
@@ -133,12 +154,13 @@ All parsers and encoders enforce safe defaults against untrusted input:
 
 `toml.Error` is a tagged union with variants `.syntax(message, line, column)`,
 `.duplicate(message, line, column)` (a key or table given twice), and `.type(message)` (the
-document does not fit the target type), with `E.message`, `E.line`, `E.column`, and
-`E.to_string()` getters:
+document does not fit the target type), with `E.message`, `E.line`, `E.column`, `E.to_string()`,
+and `E.format_snippet(source)` (rendering line numbers, context lines, and a caret under the
+offending column):
 
 ```rust
 toml.decode(text) ! {
-    println(E.message + " at line " + E.line + ", column " + E.column)
+    println(E.format_snippet(text))
     return
 }
 ```

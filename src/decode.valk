@@ -4,8 +4,8 @@ use valk.fs
 
 - type DecodeBytes (local &[u8])
 
-// Core parsing loop shared by `decode`, `decode_to`, `parse`, `read`, and `validate`.
-fn parse_doc[S](source: S, length: uint, max_depth: uint, max_bytes: uint, max_entries: uint, strict_v1_0: bool, validate_only: bool) Doc !Error {
+// Core parsing loop shared by `decode`, `decode_to`, `parse`, `read`, `validate`, and `Parser`.
+fn parse_doc[S](source: S, length: uint, max_depth: uint, max_bytes: uint, max_entries: uint, strict_v1_0: bool, validate_only: bool, reusable_buf: ?ByteBuffer (null)) Doc !Error {
     if max_bytes > 0 && length > max_bytes {
         throw .syntax("TOML input exceeds the maximum byte length of " + max_bytes, 1, 1)
     }
@@ -16,6 +16,7 @@ fn parse_doc[S](source: S, length: uint, max_depth: uint, max_bytes: uint, max_e
         max_entries: max_entries
         strict_v1_0: strict_v1_0
         validate_only: validate_only
+        str_buf: reusable_buf
     }
     #if S.$is_type_of(String)
     let doc = Doc.create(source)
@@ -57,10 +58,131 @@ fn parse_doc[S](source: S, length: uint, max_depth: uint, max_bytes: uint, max_e
     return doc
 }
 
-fn parse_input(text: String | local &[u8], max_depth: uint, max_bytes: uint, max_entries: uint, strict_v1_0: bool, validate_only: bool) Doc !Error {
+fn parse_input(text: String | local &[u8], max_depth: uint, max_bytes: uint, max_entries: uint, strict_v1_0: bool, validate_only: bool, reusable_buf: ?ByteBuffer (null)) Doc !Error {
     match text {
-        String as s => return parse_doc[String](s, s.bytes, max_depth, max_bytes, max_entries, strict_v1_0, validate_only) !>
-        DecodeBytes as b => return parse_doc[DecodeBytes](b, b.length, max_depth, max_bytes, max_entries, strict_v1_0, validate_only) !>
+        String as s => return parse_doc[String](s, s.bytes, max_depth, max_bytes, max_entries, strict_v1_0, validate_only, reusable_buf) !>
+        DecodeBytes as b => return parse_doc[DecodeBytes](b, b.length, max_depth, max_bytes, max_entries, strict_v1_0, validate_only, reusable_buf) !>
+    }
+}
+
+/// Reusable, configurable TOML parser that retains internal scratch buffer capacity across calls.
+///
+/// Configure limits and flags once and call `parse`, `read`, `decode`, `decode_to`, `validate`,
+/// or the `*_reader` / `*_file` methods in hot loops. Call `reset()` to update configuration
+/// and release oversized scratch buffers.
++ class Parser {
+    + max_depth: uint (DEFAULT_MAX_DEPTH)
+    + max_bytes: uint (DEFAULT_MAX_BYTES)
+    + max_entries: uint (DEFAULT_MAX_ENTRIES)
+    + deny_unknown_fields: bool (false)
+    + strict_v1_0: bool (false)
+    - str_buf: ByteBuffer (.new(64))
+
+    /// Creates a reusable parser with the given safety limits and options.
+    + static fn new(max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), deny_unknown_fields: bool (false), strict_v1_0: bool (false)) Parser {
+        return Parser {
+            max_depth: max_depth
+            max_bytes: max_bytes
+            max_entries: max_entries
+            deny_unknown_fields: deny_unknown_fields
+            strict_v1_0: strict_v1_0
+        }
+    }
+
+    /// Resets parser options and clears/shrinks internal scratch buffers for reuse.
+    + fn reset(max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), deny_unknown_fields: bool (false), strict_v1_0: bool (false)) {
+        this.max_depth = max_depth
+        this.max_bytes = max_bytes
+        this.max_entries = max_entries
+        this.deny_unknown_fields = deny_unknown_fields
+        this.strict_v1_0 = strict_v1_0
+        this.str_buf.clear()
+        if this.str_buf.size > 262_144 : this.str_buf.shrink_capacity(4096)
+    }
+
+    /// Parses TOML into a `json.Value`.
+    + fn decode(text: String | local &[u8]) json.Value !Error {
+        let doc = parse_input(text, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) !>
+        return doc.root.to_json()
+    }
+
+    /// Parses TOML directly into type `T`.
+    + fn decode_to[T](text: String | local &[u8]) T !Error {
+        let doc = parse_input(text, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) !>
+        return view_to[T](doc.root, "", this.deny_unknown_fields) !>
+    }
+
+    /// Parses TOML into a lossless `toml.Value`.
+    + fn parse(text: String | local &[u8]) Value !Error {
+        let doc = parse_input(text, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) !>
+        return doc.root.to_value()
+    }
+
+    /// Parses TOML into a compact, read-only, zero-copy `View`.
+    + fn read(text: String | local &[u8]) View !Error {
+        let doc = parse_input(text, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) !>
+        return doc.root
+    }
+
+    /// Validates TOML syntax, UTF-8, duplicate rules, and limits without materializing value trees.
+    + fn validate(text: String | local &[u8]) !Error {
+        parse_input(text, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, true, this.str_buf) !>
+    }
+
+    /// Reads TOML from an `io.Reader` into a `json.Value`.
+    + fn decode_reader(reader: io.Reader) json.Value !ReadError {
+        let buf = read_bounded_reader(reader, this.max_bytes) !>
+        let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) ! throw .toml(E)
+        return doc.root.to_json()
+    }
+
+    /// Reads TOML from an `io.Reader` into type `T`.
+    + fn decode_reader_to[T](reader: io.Reader) T !ReadError {
+        let buf = read_bounded_reader(reader, this.max_bytes) !>
+        let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) ! throw .toml(E)
+        return view_to[T](doc.root, "", this.deny_unknown_fields) ! throw .toml(E)
+    }
+
+    /// Reads TOML from an `io.Reader` into a lossless `toml.Value`.
+    + fn parse_reader(reader: io.Reader) Value !ReadError {
+        let buf = read_bounded_reader(reader, this.max_bytes) !>
+        let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) ! throw .toml(E)
+        return doc.root.to_value()
+    }
+
+    /// Reads TOML from an `io.Reader` into a `View`.
+    + fn read_reader(reader: io.Reader) View !ReadError {
+        let buf = read_bounded_reader(reader, this.max_bytes) !>
+        let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, this.max_depth, this.max_bytes, this.max_entries, this.strict_v1_0, false, this.str_buf) ! throw .toml(E)
+        return doc.root
+    }
+
+    /// Reads TOML from a file at `path` into a `json.Value`.
+    + fn decode_file(path: String) json.Value !ReadError {
+        let stream = fs.stream(path) ! throw .io(E)
+        defer stream.close() _
+        return this.decode_reader(stream) !>
+    }
+
+    /// Reads TOML from a file at `path` into type `T`.
+    + fn decode_file_to[T](path: String) T !ReadError {
+        let stream = fs.stream(path) ! throw .io(E)
+        defer stream.close() _
+        return this.decode_reader_to[T](stream) !>
+    }
+
+    /// Reads TOML from a file at `path` into a lossless `toml.Value`.
+    + fn parse_file(path: String) Value !ReadError {
+        let stream = fs.stream(path) ! throw .io(E)
+        defer stream.close() _
+        return this.parse_reader(stream) !>
+    }
+
+    /// Reads TOML from a file at `path` into a `View`.
+    + fn read_file(path: String) View !ReadError {
+        let stream = fs.stream(path) ! throw .io(E)
+        defer stream.close() _
+        return this.read_reader(stream) !>
     }
 }
 
@@ -189,6 +311,13 @@ fn read_bounded_reader(reader: io.Reader, max_bytes: uint) ByteBuffer !ReadError
     return doc.root.to_value()
 }
 
+/// Reads TOML from an `io.Reader` (enforcing `max_bytes` while reading) into a compact read-only `View`.
++ fn read_reader(reader: io.Reader, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) View !ReadError {
+    let buf = read_bounded_reader(reader, max_bytes) !>
+    let doc = parse_doc[DecodeBytes](buf.view(0, buf.length), buf.length, max_depth, max_bytes, max_entries, strict_v1_0, false) ! throw .toml(E)
+    return doc.root
+}
+
 /// Reads TOML from a file at `path` (enforcing `max_bytes` while streaming) and returns a `json.Value`.
 + fn decode_file(path: String, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) json.Value !ReadError {
     let stream = fs.stream(path) ! throw .io(E)
@@ -208,4 +337,11 @@ fn read_bounded_reader(reader: io.Reader, max_bytes: uint) ByteBuffer !ReadError
     let stream = fs.stream(path) ! throw .io(E)
     defer stream.close() _
     return parse_reader(stream, max_depth, max_bytes, max_entries, strict_v1_0) !>
+}
+
+/// Reads TOML from a file at `path` (enforcing `max_bytes` while streaming) into a compact read-only `View`.
++ fn read_file(path: String, max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) View !ReadError {
+    let stream = fs.stream(path) ! throw .io(E)
+    defer stream.close() _
+    return read_reader(stream, max_depth, max_bytes, max_entries, strict_v1_0) !>
 }

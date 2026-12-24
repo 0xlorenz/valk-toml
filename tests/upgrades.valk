@@ -1,0 +1,553 @@
+use toml
+use valk.json
+use valk.fs
+use valk.time
+
+test "Date/Time comparison, epoch helpers, timezone conversion, and zero-alloc formatting" {
+    // Date helpers
+    let d1 = toml.Date.new(1970, 1, 1) !!
+    let d2 = toml.Date.new(2024, 2, 29) !!
+    let d3 = toml.Date.new(1969, 12, 31) !!
+    assert(d1.unix_seconds() == 0)
+    assert(d3.unix_seconds() == -86400)
+    assert(d1.day_of_week() == 4) // Thursday
+    assert(d3.day_of_week() == 3) // Wednesday
+    assert((toml.Date.new(2024, 1, 1) !!).day_of_week() == 1) // Monday
+    assert((toml.Date.new(1969, 12, 28) !!).day_of_week() == 0) // Sunday
+    assert((toml.Date.new(1969, 12, 27) !!).day_of_week() == 6) // Saturday
+    assert(d2.is_leap_year())
+    assert(!d1.is_leap_year())
+    assert(d2.day_of_year() == 60)
+    assert((toml.Date.new(2024, 12, 31) !!).day_of_year() == 366)
+    assert((toml.Date.new(2023, 12, 31) !!).day_of_year() == 365)
+
+    // Date ordering
+    assert(d3 < d1 && d1 < d2)
+    assert(d1 <= d1 && d2 >= d1 && d2 > d3)
+    assert(d1.compare(d2) == -1 && d2.compare(d1) == 1 && d1.compare(d1) == 0)
+
+    // Date epoch round-trip across full range (including year 0000 and 9999)
+    let y0 = toml.Date.new(0, 1, 1) !!
+    let y9 = toml.Date.new(9999, 12, 31) !!
+    assert((toml.Date.from_unix_seconds(0) !!) == d1)
+    assert((toml.Date.from_unix_seconds(-1) !!) == d3)
+    assert((toml.Date.from_unix_seconds(d2.unix_seconds()) !!) == d2)
+    assert((toml.Date.from_unix_seconds(y0.unix_seconds()) !!) == y0)
+    assert((toml.Date.from_unix_seconds(y9.unix_seconds()) !!) == y9)
+
+    // Time helpers & ordering
+    let t1 = toml.Time.new(7, 30, 0, 0) !!
+    let t2 = toml.Time.new(7, 30, 0, 500_000_000) !!
+    let t3 = toml.Time.new(23, 59, 60, 123_000_000) !!
+    assert(t1 < t2 && t2 < t3 && t3 > t1 && t1 <= t1 && t3 >= t2)
+    assert(t1.total_seconds() == 7 * 3600 + 30 * 60)
+    assert(t2.total_nanoseconds() == (7 * 3600 + 30 * 60).to(u64) * 1_000_000_000 + 500_000_000)
+
+    // LocalDateTime helpers & ordering
+    let l1 = toml.LocalDateTime.from_unix_seconds(0, 250_000_000) !!
+    assert(l1.to_string() == "1970-01-01T00:00:00.25")
+    assert(l1.unix_seconds() == 0)
+    assert(l1.unix_millis() == 250)
+    let l2 = toml.LocalDateTime.from_unix_seconds(-1, 0) !!
+    assert(l2.to_string() == "1969-12-31T23:59:59")
+    assert(l2 < l1 && l1 > l2)
+    let with_off = l1.with_offset(120, is_utc: false) !!
+    assert(with_off.to_string() == "1970-01-01T00:00:00.25+02:00")
+
+    // OffsetDateTime instant comparison, same_instant, to_utc, to_offset, leap second preservation
+    let utc = toml.OffsetDateTime.parse("2025-06-15T10:00:00Z") !!
+    let plus2 = toml.OffsetDateTime.parse("2025-06-15T12:00:00+02:00") !!
+    let minus5 = toml.OffsetDateTime.parse("2025-06-15T05:00:00-05:00") !!
+    assert(utc != plus2) // structural equality preserves offset representation
+    assert(utc.same_instant(plus2))
+    assert(plus2.same_instant(minus5))
+    assert(utc.compare(plus2) == 0)
+    assert((plus2.to_utc() !!) == utc)
+    assert((utc.to_offset(120) !!) == plus2)
+    assert((utc.to_offset(-300) !!) == minus5)
+    assert(utc.unix_seconds() == plus2.unix_seconds())
+    assert(utc.unix_millis() == plus2.unix_millis())
+    assert((toml.OffsetDateTime.from_unix_seconds(utc.unix_seconds(), 0, 120, false) !!) == plus2)
+
+    // Leap second ordering & offset conversion
+    let before_leap = toml.OffsetDateTime.parse("1979-05-27T23:59:59.999Z") !!
+    let leap = toml.OffsetDateTime.parse("1979-05-27T23:59:60.000Z") !!
+    let after_leap = toml.OffsetDateTime.parse("1979-05-28T00:00:00Z") !!
+    assert(before_leap < leap && leap < after_leap)
+    let leap_ist = leap.to_offset(330) !!
+    assert(leap_ist.to_string() == "1979-05-28T05:29:60+05:30")
+    assert((leap_ist.to_utc() !!) == leap)
+
+    // from_datetime helpers
+    let dt = time.DateTime.new(2025, 4, 5, 6, 7, 8, 900000) !!
+    assert(toml.Date.from_datetime(dt).to_string() == "2025-04-05")
+    assert(toml.Time.from_datetime(dt).to_string() == "06:07:08.9")
+    assert(toml.LocalDateTime.from_datetime(dt).to_string() == "2025-04-05T06:07:08.9")
+
+    // Zero-alloc format_in and format_into
+    let stack = [u8]{ 0 x 64 }
+    let n_d = d2.format_in(stack) !!
+    assert(stack.view(0, n_d).to_string() == "2024-02-29")
+    let n_t = t3.format_in(stack) !!
+    assert(stack.view(0, n_t).to_string() == "23:59:60.123")
+    let n_l = l1.format_in(stack) !!
+    assert(stack.view(0, n_l).to_string() == "1970-01-01T00:00:00.25")
+    let n_o = plus2.format_in(stack) !!
+    assert(stack.view(0, n_o).to_string() == "2025-06-15T12:00:00+02:00")
+
+    let small = [u8]{ 0 x 4 }
+    let failed_in = false
+    d2.format_in(small) ! { assert(E == .write) failed_in = true }
+    assert(failed_in)
+
+    let out = ByteBuffer.new(64)
+    let w = plus2.format_into(out) !!
+    assert(w == 25 && out.to_string() == "2025-06-15T12:00:00+02:00")
+}
+
+test "Rich error snippets with line, column, context, and caret" {
+    let src = "name = \"app\"\nport = 012\ndebug = true\n"
+    let caught = false
+    toml.decode(src) ! {
+        caught = true
+        let snip = E.format_snippet(src, context_lines: 1)
+        assert(snip.contains("error: '012' has a leading zero (line 2, column 8)"))
+        assert(snip.contains("1 | name = \"app\""))
+        assert(snip.contains("2 | port = 012"))
+        assert(snip.contains("|        ^"))
+        assert(snip.contains("3 | debug = true"))
+
+        let buf = ByteBuffer.new(128)
+        let n = E.format_snippet_into(src, buf, context_lines: 0) !!
+        assert(n == buf.length)
+        let s0 = buf.to_string()
+        assert(s0.contains("2 | port = 012"))
+        assert(!s0.contains("1 |"))
+        assert(!s0.contains("3 |"))
+    }
+    assert(caught)
+
+    // Type error (no line/col) formats cleanly
+    let te: toml.Error = .type("'port' is missing")
+    assert(te.format_snippet(src) == "error: 'port' is missing")
+
+    // ReadError.format_snippet delegates to inner error
+    let re: toml.ReadError = .toml(.syntax("bad", 1, 2))
+    assert(re.format_snippet("a = 1\n").contains("1 | a = 1"))
+}
+
+test "Value dotted path lookup, mutation, merge, clone, equality, and JSON interop" {
+    let doc = toml.Value.new_table()
+    doc.set("name", .string("app")) !!
+    doc.set_path("server.host", .string("127.0.0.1")) !!
+    doc.set_path("server.port", .int(8080)) !!
+    doc.set_path("a.\"b.c\".d", .bool(true)) !!
+
+    assert(doc.has_path("server.host"))
+    assert(doc.has_path("a.\"b.c\".d"))
+    assert(!doc.has_path("server.missing"))
+    assert((doc.get_path("server.port") !!).as_int() !! == 8080)
+    assert((doc.get_path("a.\"b.c\".d") !!).as_bool() !!)
+
+    // Array push & set_at
+    let arr = toml.Value.new_array()
+    arr.push(.int(10)) !!
+    arr.push(.int(20)) !!
+    arr.set_at(1, .int(25)) !!
+    doc.set("nums", arr) !!
+    assert((doc.get("nums") !!).at(1) !! == .int(25))
+
+    // set_path fails if intermediate segment is not a table
+    let bad_intermediate = false
+    doc.set_path("server.port.sub", .int(1)) ! {
+        assert(E is .type)
+        bad_intermediate = true
+    }
+    assert(bad_intermediate)
+
+    // Clone & equality
+    let copy = doc.clone()
+    assert(copy == doc)
+    copy.set_path("server.port", .int(9090)) !!
+    assert(copy != doc)
+    assert((doc.get_path("server.port") !!).as_int() !! == 8080)
+
+    // Deep merge (layered config override)
+    let override_doc = toml.parse("
+        [server]
+        port = 9999
+        tls = true
+
+        [metrics]
+        enabled = true
+    ") !!
+    doc.merge(override_doc) !!
+    assert((doc.get_path("server.host") !!).as_string() !! == "127.0.0.1")
+    assert((doc.get_path("server.port") !!).as_int() !! == 9999)
+    assert((doc.get_path("server.tls") !!).as_bool() !!)
+    assert((doc.get_path("metrics.enabled") !!).as_bool() !!)
+
+    // Remove & remove_path
+    let removed = doc.remove_path("a.\"b.c\".d")
+    assert(isset(removed) && removed == .bool(true))
+    assert(!doc.has_path("a.\"b.c\".d"))
+    let removed_top = doc.remove("name")
+    assert(isset(removed_top) && removed_top == .string("app"))
+    assert(!doc.has("name"))
+    assert(doc.keys().length == 4)
+
+    // Value.from_json round-trip
+    let jv = json.new_object()
+    jv.set("x", json.new_int(7))
+    jv.set("skip", null)
+    jv.set("tags", json.new_array(.{ json.new_string("a"), json.new_string("b") }))
+    let tv = toml.Value.from_json(jv)
+    assert(tv.has("x") && !tv.has("skip"))
+    assert((tv.get("x") !!).as_int() !! == 7)
+    assert((tv.get("tags") !!).length == 2)
+}
+
+test "View dotted paths, zero-alloc iteration, and direct View encoding" {
+    let src = "
+        z = 1
+        a = \"hi\"
+        nums = [10, 20, 30]
+
+        [server]
+        host = \"localhost\"
+        port = 8080
+
+        [server.\"tls.v1\"]
+        enabled = true
+    "
+    let view = toml.read(src) !!
+    assert(view.has_path("server.host"))
+    assert(view.has_path("server.\"tls.v1\".enabled"))
+    assert(!view.has_path("server.nope"))
+    assert(view.get_path("server.host").string == "localhost")
+    assert(view.get_path("server.\"tls.v1\".enabled").bool)
+    assert((view.get_path_required("server.port") !!).int == 8080)
+
+    let missing_req = false
+    view.get_path_required("server.missing") ! { missing_req = true }
+    assert(missing_req)
+
+    // Zero-alloc callbacks
+    let seen_keys = Array[String]{}
+    view.each_entry(fn(k: String, _v: toml.View) {
+        seen_keys.append(k)
+    })
+    assert(seen_keys.join(",") == "z,a,nums,server")
+
+    let totals = Array[int]{}
+    view["nums"].each_item(fn(item: toml.View, idx: uint) {
+        totals.append(item.int + idx.to(int))
+    })
+    assert(totals.length == 3)
+    assert((totals.get(0) !!) == 10 && (totals.get(1) !!) == 21 && (totals.get(2) !!) == 32)
+
+    // Direct View.encode & encode_into with options
+    let sorted = view.encode(toml.EncodeOptions { sort_keys: true })
+    assert(sorted.index_of("a = ") !! < sorted.index_of("nums = ") !!)
+    assert(sorted.index_of("nums = ") !! < sorted.index_of("z = ") !!)
+    let back = toml.parse(sorted) !!
+    assert(back == view.to_value())
+
+    let out = ByteBuffer.new(128)
+    let written = view.encode_into(out, toml.EncodeOptions { compact: true }) !!
+    assert(written == out.length)
+    assert(!out.to_string().contains("\n\n"))
+}
+
+class OptsSub {
+    z_val: int
+    a_val: String
+}
+
+class OptsDoc {
+    zeta: int
+    alpha: String
+    notes: String
+    items: Array[int]
+    sub: OptsSub
+    list: Array[OptsSub]
+}
+
+test "EncodeOptions: sort_keys, compact, inline_tables, multiline_strings, pretty_arrays" {
+    let doc = OptsDoc {
+        zeta: 2
+        alpha: "first"
+        notes: "line1\nline2\nwith \"\"\"quotes\"\"\" and trailing\""
+        items: .{ 1, 2, 3 }
+        sub: OptsSub { z_val: 9, a_val: "ok" }
+        list: .{ OptsSub { z_val: 1, a_val: "x" }, OptsSub { z_val: 2, a_val: "y" } }
+    }
+
+    // 1. sort_keys (typed, Value, json.Value)
+    let s_typed = toml.encode_of(doc, toml.EncodeOptions { sort_keys: true })
+    assert(s_typed.index_of("alpha = ") !! < s_typed.index_of("items = ") !!)
+    assert(s_typed.index_of("items = ") !! < s_typed.index_of("notes = ") !!)
+    assert(s_typed.index_of("notes = ") !! < s_typed.index_of("zeta = ") !!)
+    assert(s_typed.index_of("a_val = ") !! < s_typed.index_of("z_val = ") !!)
+    let back1 = toml.decode_to[OptsDoc](s_typed) !!
+    assert(back1.notes == doc.notes && back1.sub.a_val == "ok")
+
+    // 2. compact
+    let c_typed = toml.encode_of(doc, toml.EncodeOptions { compact: true })
+    assert(c_typed.contains("zeta=2\n"))
+    assert(c_typed.contains("items=[1,2,3]\n"))
+    assert(!c_typed.contains("\n\n"))
+    let back2 = toml.decode_to[OptsDoc](c_typed) !!
+    assert(back2.zeta == 2 && back2.items.length == 3)
+
+    // 3. inline_tables
+    let i_typed = toml.encode_of(doc, toml.EncodeOptions { inline_tables: true, sort_keys: true })
+    assert(!i_typed.contains("[sub]"))
+    assert(!i_typed.contains("[[list]]"))
+    assert(i_typed.contains("sub = { a_val = \"ok\", z_val = 9 }\n"))
+    assert(i_typed.contains("list = [{ a_val = \"x\", z_val = 1 }, { a_val = \"y\", z_val = 2 }]\n"))
+    // Must be valid strict TOML 1.0!
+    toml.validate(i_typed, strict_v1_0: true) !!
+    let back3 = toml.decode_to[OptsDoc](i_typed) !!
+    assert(back3.sub.z_val == 9 && (back3.list.get(1) !!).a_val == "y")
+
+    // 4. multiline_strings (including tricky quotes, leading newline, CR, backslashes)
+    let m_typed = toml.encode_of(doc, toml.EncodeOptions { multiline_strings: true })
+    assert(m_typed.contains("notes = \"\"\"\n"))
+    let back4 = toml.decode_to[OptsDoc](m_typed) !!
+    assert(back4.notes == doc.notes)
+
+    let tricky = toml.Value.new_table()
+    tricky.set("lead_nl", .string("\nhello")) !!
+    tricky.set("just_nl", .string("\n")) !!
+    tricky.set("two_q", .string("a\n\"\"")) !!
+    tricky.set("three_q", .string("a\n\"\"\"")) !!
+    tricky.set("four_q", .string("a\n\"\"\"\"")) !!
+    tricky.set("bs_nl", .string("a\\\nb")) !!
+    tricky.set("crlf", .string("a\r\nb")) !!
+    let tricky_out = toml.encode_value(tricky, toml.EncodeOptions { multiline_strings: true, sort_keys: true })
+    let tricky_back = toml.parse(tricky_out) !!
+    assert(tricky_back == tricky)
+
+    // 5. pretty_arrays
+    let p_typed = toml.encode_of(doc, toml.EncodeOptions { pretty_arrays: true })
+    assert(p_typed.contains("items = [\n  1,\n  2,\n  3,\n]\n"))
+    let back5 = toml.decode_to[OptsDoc](p_typed) !!
+    assert(back5.items.length == 3 && (back5.items.get(2) !!) == 3)
+}
+
+test "Reusable Parser, Encoder, Scanner.reset()/reuse()/skip_value(), and write_file/read_file" {
+    // 1. Reusable Parser
+    let parser = toml.Parser.new(max_depth: 16, strict_v1_0: true, deny_unknown_fields: true)
+    let v1 = parser.read("a = 1\nb = \"hi\"\n") !!
+    assert(v1["a"].int == 1)
+    let rejected_11 = false
+    parser.validate("a = { x = 1, }\n") ! { rejected_11 = true }
+    assert(rejected_11)
+
+    parser.reset(strict_v1_0: false)
+    parser.validate("a = { x = 1, }\n") !!
+
+    // 2. Reusable Encoder
+    let enc = toml.Encoder.new(toml.EncodeOptions { sort_keys: true })
+    let tv = toml.parse("b = 2\na = 1\n") !!
+    assert(enc.encode_value(tv) == "a = 1\nb = 2\n")
+    enc.reset(toml.EncodeOptions { compact: true, sort_keys: true })
+    assert(enc.encode_value(tv) == "a=1\nb=2\n")
+    let buf = [u8]{ 0 x 64 }
+    let n = enc.encode_value_in(tv, buf) !!
+    assert(buf.view(0, n).to_string() == "a=1\nb=2\n")
+
+    // 3. Scanner.reset(), reuse(), skip_value(), and dotted-key depth enforcement
+    let sc = toml.Scanner.new("skip_me = { a = [1, { b = 2 }] }\nkeep = 42\n") !!
+    let ev1 = sc.next() !!
+    assert(ev1 is .key)
+    sc.skip_value() !!
+    let ev2 = sc.next() !!
+    assert(ev2 is .key)
+    let ev3 = sc.next() !!
+    match ev3 {
+        .int(val) => assert(val == 42)
+        default => assert(false)
+    }
+    assert((sc.next() !!) is .eof)
+
+    // Rewind same input with reset()
+    sc.reset()
+    let ev_again = sc.next() !!
+    assert(ev_again is .key)
+
+    // Reuse with new input
+    let sc2 = sc.reuse("x = \"reused\"\n") !!
+    assert((sc2.next() !!) is .key)
+    match sc2.next() !! {
+        .string(s) => assert(s == "reused")
+        default => assert(false)
+    }
+
+    // Scanner enforces dotted-key nesting depth consistently with decode
+    let sc_deep = toml.Scanner.new("a.b.c = [[1]]\n", max_depth: 3) !!
+    let sc_depth_err = false
+    while true {
+        let ev = sc_deep.next() ! {
+            assert(E is .syntax)
+            sc_depth_err = true
+            break
+        }
+        if ev is .eof : break
+    }
+    assert(sc_depth_err)
+
+    // 4. write_file / write_file_value / write_file_of / read_file / read_reader
+    let tmp = "/tmp/valk_toml_write_read_test.toml"
+    defer fs.delete_file(tmp) _
+    toml.write_file_value(tmp, tv, toml.EncodeOptions { sort_keys: true }) !!
+    let rv = toml.read_file(tmp) !!
+    assert(rv["a"].int == 1 && rv["b"].int == 2)
+
+    let sub = OptsSub { z_val: 7, a_val: "file" }
+    toml.write_file_of(tmp, sub, toml.EncodeOptions { sort_keys: true }) !!
+    let got_sub = toml.decode_file_to[OptsSub](tmp) !!
+    assert(got_sub.z_val == 7 && got_sub.a_val == "file")
+
+    let jv = json.new_object()
+    jv.set("hello", json.new_string("world"))
+    toml.write_file(tmp, jv) !!
+    let rb = ByteBuffer.new(64)
+    rb.write("k = 99\n")
+    let rview = toml.read_reader(rb.reader()) !!
+    assert(rview["k"].int == 99)
+}
+
+class DefaultAndF32 {
+    count: int $tag(default)
+    label: String $tag(default)
+    pos_inf: f32
+    neg_inf: f32
+    nan_val: f32
+}
+
+test "Typed decoding: $tag(default) and f32 inf/nan preservation + overflow check" {
+    let parsed = toml.decode_to[DefaultAndF32]("pos_inf = inf\nneg_inf = -inf\nnan_val = nan\n") !!
+    assert(parsed.count == 0)
+    assert(parsed.label == "")
+    assert(parsed.pos_inf > 1e30)
+    assert(parsed.neg_inf < -1e30)
+    assert(parsed.nan_val != parsed.nan_val)
+
+    // Finite f64 that overflows f32 is still rejected
+    let ov = false
+    toml.decode_to[DefaultAndF32]("pos_inf = 1e100\nneg_inf = 0.0\nnan_val = 0.0\n") ! {
+        assert(E is .type)
+        ov = true
+    }
+    assert(ov)
+}
+
+test "Additional coverage: maps sort_keys, Encoder/Parser full API, large-table View path, error paths" {
+    // 1. sort_keys on HashMap[String, int], HashMap[int, String], FlatMap[String, int], and json.Value
+    let hm = HashMap[String, int]{}
+    hm.set("z", 3)
+    hm.set("a", 1)
+    hm.set("m", 2)
+    let hm_out = toml.encode_of(hm, toml.EncodeOptions { sort_keys: true })
+    assert(hm_out == "a = 1\nm = 2\nz = 3\n")
+
+    let fm = FlatMap[String, int]{}
+    fm.set("beta", 2)
+    fm.set("alpha", 1)
+    let fm_out = toml.encode_of(fm, toml.EncodeOptions { sort_keys: true, compact: true })
+    assert(fm_out == "alpha=1\nbeta=2\n")
+
+    let jv = json.new_object()
+    jv.set("z", json.new_int(1))
+    jv.set("a", json.new_int(2))
+    let jsub = json.new_object()
+    jsub.set("y", json.new_bool(true))
+    jsub.set("x", json.new_string("hi\nthere"))
+    jv.set("sub", jsub)
+    let enc = toml.Encoder.new(toml.EncodeOptions { sort_keys: true, inline_tables: true })
+    let j_inline = enc.encode(jv)
+    assert(j_inline == "a = 2\nsub = { x = \"hi\\nthere\", y = true }\nz = 1\n")
+    toml.validate(j_inline, strict_v1_0: true) !!
+
+    let j_buf = ByteBuffer.new(64)
+    let j_len = enc.encode_into(jv, j_buf) !!
+    assert(j_len == j_buf.length && j_buf.to_string() == j_inline)
+
+    // Encoder.encode_of / encode_view
+    let view = toml.read("b = 2\na = 1\n") !!
+    assert(enc.encode_view(view) == "a = 1\nb = 2\n")
+    let sub = OptsSub { z_val: 5, a_val: "ok" }
+    assert(enc.encode_of(sub) == "a_val = \"ok\"\nz_val = 5\n")
+
+    // 2. Large table (30+ keys) View.get_path exercises hash index byte-slice lookup
+    let big = ByteBuffer.new(512)
+    big.write("[cfg]\n")
+    let i: uint = 0
+    while i < 30 {
+        big.write("k")
+        big.write_uint_ascii(i)
+        big.write(" = ")
+        big.write_uint_ascii(i)
+        big.write_byte('\n')
+        i++
+    }
+    let big_view = toml.read(big.to_string()) !!
+    assert(big_view.get_path("cfg.k0").int == 0)
+    assert(big_view.get_path("cfg.k25").int == 25)
+    assert(big_view.get_path("cfg.missing").is_missing)
+
+    // 3. Parser full methods (decode, parse, decode_to, reader/file)
+    let p = toml.Parser.new()
+    let pd = p.decode("a_val = \"p\"\nz_val = 3\n") !!
+    assert(pd["z_val"].int == 3)
+    let pv = p.parse("a_val = \"p\"\nz_val = 3\n") !!
+    assert((pv.get("z_val") !!).as_int() !! == 3)
+    let pt = p.decode_to[OptsSub]("a_val = \"p\"\nz_val = 3\n") !!
+    assert(pt.a_val == "p" && pt.z_val == 3)
+
+    let rb = ByteBuffer.new(64)
+    rb.write("a_val = \"r\"\nz_val = 4\n")
+    let pr = p.decode_reader_to[OptsSub](rb.reader()) !!
+    assert(pr.a_val == "r" && pr.z_val == 4)
+
+    // 4. Nested inline-table dotted-key depth check in Scanner
+    let sc_nested = toml.Scanner.new("x = { a.b = { c.d = [[1]] } }\n", max_depth: 5) !!
+    let nested_err = false
+    while true {
+        let ev = sc_nested.next() ! {
+            assert(E is .syntax)
+            nested_err = true
+            break
+        }
+        if ev is .eof : break
+    }
+    assert(nested_err)
+
+    // 5. Value mutation error paths & Date/OffsetDateTime range errors
+    let scalar: toml.Value = .int(5)
+    let e_set = false
+    scalar.set("k", .int(1)) ! { assert(E is .type) e_set = true }
+    assert(e_set)
+    let e_push = false
+    scalar.push(.int(1)) ! { assert(E is .type) e_push = true }
+    assert(e_push)
+    let e_merge = false
+    scalar.merge(toml.Value.new_table()) ! { assert(E is .type) e_merge = true }
+    assert(e_merge)
+
+    let arr = toml.Value.new_array()
+    let e_oob = false
+    arr.set_at(0, .int(1)) ! { assert(E is .type) e_oob = true }
+    assert(e_oob)
+
+    let e_epoch = false
+    toml.Date.from_unix_seconds(999_999_999_999) ! { assert(E is .type) e_epoch = true }
+    assert(e_epoch)
+
+    let y0_dt = toml.OffsetDateTime.parse("0000-01-01T00:00:00+02:00") !!
+    let e_utc = false
+    y0_dt.to_utc() ! { assert(E is .type) e_utc = true }
+    assert(e_utc)
+}

@@ -1,4 +1,5 @@
 use valk.time
+use valk.io
 
 - type ByteView (local &[u8])
 
@@ -16,6 +17,17 @@ use valk.time
         return Date { year: year.to(u16), month: month.to(u8), day: day.to(u8) }
     }
 
+    /// Creates a `Date` from the calendar date of a `time.DateTime`.
+    + static fn from_datetime(dt: time.DateTime) Date {
+        return Date { year: dt.year().to(u16), month: dt.month().to(u8), day: dt.day().to(u8) }
+    }
+
+    /// Creates a `Date` from Unix epoch seconds (UTC).
+    + static fn from_unix_seconds(seconds: int) Date !Error {
+        let days = floor_div_86400(seconds)
+        return civil_from_days(days) ?? throw .type("Unix timestamp is outside the valid TOML date range (0000..9999)")
+    }
+
     /// Parses a TOML local date (`YYYY-MM-DD`).
     + static fn parse(text: String | local &[u8]) Date !Error {
         match text {
@@ -29,22 +41,90 @@ use valk.time
         return time.DateTime.new(this.year.to(int), this.month.to(uint), this.day.to(uint)) ! throw .type("Date is outside the range of time.DateTime")
     }
 
+    /// Returns Unix epoch seconds at midnight UTC (`00:00:00Z`) for this date.
+    + fn unix_seconds() int {
+        return days_from_civil(this.year.to(int), this.month.to(int), this.day.to(int)) * 86400
+    }
+
+    /// Returns whether this date's year is a leap year in the proleptic Gregorian calendar.
+    + fn is_leap_year() bool {
+        let y = this.year.to(uint)
+        return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    }
+
+    /// Returns the 1-based day of the year (`1..366`).
+    + fn day_of_year() uint {
+        let y = this.year.to(uint)
+        let m = this.month.to(uint)
+        let total = this.day.to(uint)
+        let i: uint = 1
+        while i < m {
+            total += days_in_month(y, i)
+            i++
+        }
+        return total
+    }
+
+    /// Returns the day of the week (`0` = Sunday, `1` = Monday, ..., `6` = Saturday).
+    + fn day_of_week() uint {
+        let days = days_from_civil(this.year.to(int), this.month.to(int), this.day.to(int))
+        // 1970-01-01 was a Thursday (4)
+        let rem = (days + 4) % 7
+        return (rem < 0 ? rem + 7 : rem).to(uint)
+    }
+
+    /// Compares two dates chronologically, returning `-1`, `0`, or `1`.
+    + fn compare(other: Date) int {
+        if this.year != other.year : return this.year < other.year ? -1 : 1
+        if this.month != other.month : return this.month < other.month ? -1 : 1
+        if this.day != other.day : return this.day < other.day ? -1 : 1
+        return 0
+    }
+
     + fn equals(other: Date) bool $eq {
         return this.year == other.year && this.month == other.month && this.day == other.day
     }
 
+    + fn lt(other: Date) bool $lt { return this.compare(other) < 0 }
+    + fn lte(other: Date) bool $lte { return this.compare(other) <= 0 }
+    + fn gt(other: Date) bool $gt { return this.compare(other) > 0 }
+    + fn gte(other: Date) bool $gte { return this.compare(other) >= 0 }
+
+    /// Formats this date (`YYYY-MM-DD`) into `out` with zero heap allocations and returns bytes written (`10`).
+    + fn format_in(out: local mut &[u8]) uint !io.IoError {
+        if out.length < 10 : throw .write
+        return this.write_slice(out, 0)
+    }
+
+    /// Writes this date (`YYYY-MM-DD`) to `out` and returns bytes written (`10`).
+    + fn format_into(out: io.Writer) uint !io.IoError {
+        let buf = [u8]{ 0 x 10 }
+        let len = this.write_slice(buf, 0)
+        match out {
+            ByteBuffer as bb => bb.write(buf.view(0, len))
+            default => io.write_all(out, buf.view(0, len)) !>
+        }
+        return len
+    }
+
     + fn to_string() String $auto {
-        let out = ByteBuffer.new(16)
-        this.write_to(out)
-        return out.into_string()
+        let buf = [u8]{ 0 x 10 }
+        let len = this.write_slice(buf, 0)
+        return buf.view(0, len).to_string()
+    }
+
+    fn write_slice(out: local mut &[u8], pos: uint) uint {
+        let p = write_padded_slice(out, pos, this.year.to(uint), 4)
+        out[p++] = '-'
+        p = write_padded_slice(out, p, this.month.to(uint), 2)
+        out[p++] = '-'
+        return write_padded_slice(out, p, this.day.to(uint), 2)
     }
 
     fn write_to(out: ByteBuffer) {
-        write_padded(out, this.year.to(uint), 4)
-        out.write_byte('-')
-        write_padded(out, this.month.to(uint), 2)
-        out.write_byte('-')
-        write_padded(out, this.day.to(uint), 2)
+        let buf = [u8]{ 0 x 10 }
+        let len = this.write_slice(buf, 0)
+        out.write(buf.view(0, len))
     }
 }
 
@@ -70,6 +150,16 @@ use valk.time
         }
     }
 
+    /// Creates a `Time` from the time-of-day of a `time.DateTime`.
+    + static fn from_datetime(dt: time.DateTime) Time {
+        return Time {
+            hour: dt.hour().to(u8)
+            minute: dt.minute().to(u8)
+            second: dt.second().to(u8)
+            nanosecond: (dt.microsecond() * 1000).to(u32)
+        }
+    }
+
     /// Parses a TOML local time (`HH:MM`, `HH:MM:SS`, or `HH:MM:SS.fff`).
     ///
     /// When `strict_v1_0` is `true`, seconds are required.
@@ -80,24 +170,72 @@ use valk.time
         }
     }
 
+    /// Returns whole seconds since midnight (`0..86400`, allowing `86400` on a leap second).
+    + fn total_seconds() uint {
+        return this.hour.to(uint) * 3600 + this.minute.to(uint) * 60 + this.second.to(uint)
+    }
+
+    /// Returns nanoseconds since midnight.
+    + fn total_nanoseconds() u64 {
+        return this.total_seconds().to(u64) * 1_000_000_000 + this.nanosecond.to(u64)
+    }
+
+    /// Compares two times chronologically, returning `-1`, `0`, or `1`.
+    + fn compare(other: Time) int {
+        if this.hour != other.hour : return this.hour < other.hour ? -1 : 1
+        if this.minute != other.minute : return this.minute < other.minute ? -1 : 1
+        if this.second != other.second : return this.second < other.second ? -1 : 1
+        if this.nanosecond != other.nanosecond : return this.nanosecond < other.nanosecond ? -1 : 1
+        return 0
+    }
+
     + fn equals(other: Time) bool $eq {
         return this.hour == other.hour && this.minute == other.minute && this.second == other.second && this.nanosecond == other.nanosecond
     }
 
-    + fn to_string() String $auto {
-        let out = ByteBuffer.new(20)
-        this.write_to(out)
-        return out.into_string()
+    + fn lt(other: Time) bool $lt { return this.compare(other) < 0 }
+    + fn lte(other: Time) bool $lte { return this.compare(other) <= 0 }
+    + fn gt(other: Time) bool $gt { return this.compare(other) > 0 }
+    + fn gte(other: Time) bool $gte { return this.compare(other) >= 0 }
+
+    /// Formats this time into `out` with zero heap allocations and returns bytes written (`8..18`).
+    + fn format_in(out: local mut &[u8]) uint !io.IoError {
+        let buf = [u8]{ 0 x 20 }
+        let len = this.write_slice(buf, 0)
+        if len > out.length : throw .write
+        let i: uint = 0
+        while i < len {
+            out[i] = buf[i]
+            i++
+        }
+        return len
     }
 
-    fn write_to(out: ByteBuffer) {
-        write_padded(out, this.hour.to(uint), 2)
-        out.write_byte(':')
-        write_padded(out, this.minute.to(uint), 2)
-        out.write_byte(':')
-        write_padded(out, this.second.to(uint), 2)
+    /// Writes this time to `out` and returns bytes written.
+    + fn format_into(out: io.Writer) uint !io.IoError {
+        let buf = [u8]{ 0 x 20 }
+        let len = this.write_slice(buf, 0)
+        match out {
+            ByteBuffer as bb => bb.write(buf.view(0, len))
+            default => io.write_all(out, buf.view(0, len)) !>
+        }
+        return len
+    }
+
+    + fn to_string() String $auto {
+        let buf = [u8]{ 0 x 20 }
+        let len = this.write_slice(buf, 0)
+        return buf.view(0, len).to_string()
+    }
+
+    fn write_slice(out: local mut &[u8], pos: uint) uint {
+        let p = write_padded_slice(out, pos, this.hour.to(uint), 2)
+        out[p++] = ':'
+        p = write_padded_slice(out, p, this.minute.to(uint), 2)
+        out[p++] = ':'
+        p = write_padded_slice(out, p, this.second.to(uint), 2)
         if this.nanosecond > 0 {
-            out.write_byte('.')
+            out[p++] = '.'
             let digits = [u8]{ 0 x 9 }
             let n = this.nanosecond.to(uint)
             let i: uint = 9
@@ -109,8 +247,15 @@ use valk.time
             let len: uint = 9
             while len > 1 && digits[len - 1] == '0' : len--
             let j: uint = 0
-            while j < len : out.write_byte(digits[j++])
+            while j < len : out[p++] = digits[j++]
         }
+        return p
+    }
+
+    fn write_to(out: ByteBuffer) {
+        let buf = [u8]{ 0 x 20 }
+        let len = this.write_slice(buf, 0)
+        out.write(buf.view(0, len))
     }
 }
 
@@ -124,6 +269,31 @@ use valk.time
         let date = Date.new(year, month, day) !>
         let t = Time.new(hour, minute, second, nanosecond) !>
         return LocalDateTime { date: date, time: t }
+    }
+
+    /// Creates a `LocalDateTime` from a `time.DateTime`.
+    + static fn from_datetime(dt: time.DateTime) LocalDateTime {
+        return LocalDateTime { date: Date.from_datetime(dt), time: Time.from_datetime(dt) }
+    }
+
+    /// Creates a `LocalDateTime` from Unix epoch seconds (treated as UTC) and optional nanoseconds.
+    + static fn from_unix_seconds(seconds: int, nanosecond: uint (0)) LocalDateTime !Error {
+        if nanosecond >= 1_000_000_000 : throw .type("Invalid TOML nanosecond")
+        let days = floor_div_86400(seconds)
+        let rem = floor_mod_86400(seconds)
+        let date = civil_from_days(days) ?? throw .type("Unix timestamp is outside the valid TOML date range (0000..9999)")
+        let hour = rem / 3600
+        let minute = (rem % 3600) / 60
+        let second = rem % 60
+        return LocalDateTime {
+            date: date
+            time: Time {
+                hour: hour.to(u8)
+                minute: minute.to(u8)
+                second: second.to(u8)
+                nanosecond: nanosecond.to(u32)
+            }
+        }
     }
 
     /// Parses a TOML local date-time.
@@ -145,20 +315,88 @@ use valk.time
         return time.DateTime.new(this.date.year.to(int), this.date.month.to(uint), this.date.day.to(uint), this.time.hour.to(uint), this.time.minute.to(uint), sec, us) ! throw .type("DateTime is outside the range of time.DateTime")
     }
 
+    /// Returns Unix epoch seconds treating this local date-time as UTC.
+    ///
+    /// Leap seconds (`second == 60`) are clamped to `59`.
+    + fn unix_seconds() int {
+        let sec: int = this.time.second > 59 ? 59 : this.time.second.to(int)
+        return this.date.unix_seconds() + this.time.hour.to(int) * 3600 + this.time.minute.to(int) * 60 + sec
+    }
+
+    /// Returns Unix epoch milliseconds treating this local date-time as UTC.
+    + fn unix_millis() int {
+        return this.unix_seconds() * 1000 + (this.time.nanosecond / 1_000_000).to(int)
+    }
+
+    /// Attaches a timezone offset (`-1439..1439` minutes) to produce an `OffsetDateTime`.
+    + fn with_offset(offset_minutes: int (0), is_utc: bool (true)) OffsetDateTime !Error {
+        if offset_minutes < -1439 || offset_minutes > 1439 {
+            throw .type("Invalid TOML timezone offset")
+        }
+        return OffsetDateTime {
+            date: this.date
+            time: this.time
+            offset_minutes: offset_minutes.to(i16)
+            is_utc: is_utc && offset_minutes == 0
+        }
+    }
+
+    /// Compares two local date-times chronologically, returning `-1`, `0`, or `1`.
+    + fn compare(other: LocalDateTime) int {
+        let dc = this.date.compare(other.date)
+        if dc != 0 : return dc
+        return this.time.compare(other.time)
+    }
+
     + fn equals(other: LocalDateTime) bool $eq {
         return this.date == other.date && this.time == other.time
     }
 
+    + fn lt(other: LocalDateTime) bool $lt { return this.compare(other) < 0 }
+    + fn lte(other: LocalDateTime) bool $lte { return this.compare(other) <= 0 }
+    + fn gt(other: LocalDateTime) bool $gt { return this.compare(other) > 0 }
+    + fn gte(other: LocalDateTime) bool $gte { return this.compare(other) >= 0 }
+
+    /// Formats this local date-time into `out` with zero heap allocations and returns bytes written.
+    + fn format_in(out: local mut &[u8]) uint !io.IoError {
+        let buf = [u8]{ 0 x 32 }
+        let len = this.write_slice(buf, 0)
+        if len > out.length : throw .write
+        let i: uint = 0
+        while i < len {
+            out[i] = buf[i]
+            i++
+        }
+        return len
+    }
+
+    /// Writes this local date-time to `out` and returns bytes written.
+    + fn format_into(out: io.Writer) uint !io.IoError {
+        let buf = [u8]{ 0 x 32 }
+        let len = this.write_slice(buf, 0)
+        match out {
+            ByteBuffer as bb => bb.write(buf.view(0, len))
+            default => io.write_all(out, buf.view(0, len)) !>
+        }
+        return len
+    }
+
     + fn to_string() String $auto {
-        let out = ByteBuffer.new(32)
-        this.write_to(out)
-        return out.into_string()
+        let buf = [u8]{ 0 x 32 }
+        let len = this.write_slice(buf, 0)
+        return buf.view(0, len).to_string()
+    }
+
+    fn write_slice(out: local mut &[u8], pos: uint) uint {
+        let p = this.date.write_slice(out, pos)
+        out[p++] = 'T'
+        return this.time.write_slice(out, p)
     }
 
     fn write_to(out: ByteBuffer) {
-        this.date.write_to(out)
-        out.write_byte('T')
-        this.time.write_to(out)
+        let buf = [u8]{ 0 x 32 }
+        let len = this.write_slice(buf, 0)
+        out.write(buf.view(0, len))
     }
 }
 
@@ -189,15 +427,24 @@ use valk.time
     /// Creates a UTC `OffsetDateTime` from a `time.DateTime`.
     + static fn from_datetime(dt: time.DateTime) OffsetDateTime {
         return OffsetDateTime {
-            date: Date { year: dt.year().to(u16), month: dt.month().to(u8), day: dt.day().to(u8) }
-            time: Time {
-                hour: dt.hour().to(u8)
-                minute: dt.minute().to(u8)
-                second: dt.second().to(u8)
-                nanosecond: (dt.microsecond() * 1000).to(u32)
-            }
+            date: Date.from_datetime(dt)
+            time: Time.from_datetime(dt)
             offset_minutes: 0
             is_utc: true
+        }
+    }
+
+    /// Creates an `OffsetDateTime` from UTC Unix epoch seconds, optional nanoseconds, and offset minutes.
+    + static fn from_unix_seconds(seconds: int, nanosecond: uint (0), offset_minutes: int (0), is_utc: bool (true)) OffsetDateTime !Error {
+        if offset_minutes < -1439 || offset_minutes > 1439 {
+            throw .type("Invalid TOML timezone offset")
+        }
+        let local_dt = LocalDateTime.from_unix_seconds(seconds + offset_minutes * 60, nanosecond) !>
+        return OffsetDateTime {
+            date: local_dt.date
+            time: local_dt.time
+            offset_minutes: offset_minutes.to(i16)
+            is_utc: is_utc && offset_minutes == 0
         }
     }
 
@@ -223,48 +470,185 @@ use valk.time
         return local.add_minutes(0 - off) ! throw .type("DateTime is outside the range of time.DateTime")
     }
 
+    /// Returns Unix epoch seconds in UTC (leap second `60` is clamped to `59`).
+    + fn unix_seconds() int {
+        let sec: int = this.time.second > 59 ? 59 : this.time.second.to(int)
+        return this.date.unix_seconds() + this.time.hour.to(int) * 3600 + this.time.minute.to(int) * 60 + sec - this.offset_minutes.to(int) * 60
+    }
+
+    /// Returns Unix epoch milliseconds in UTC.
+    + fn unix_millis() int {
+        return this.unix_seconds() * 1000 + (this.time.nanosecond / 1_000_000).to(int)
+    }
+
+    /// Converts this offset date-time to UTC (`Z` suffix), preserving leap seconds and nanoseconds.
+    + fn to_utc() OffsetDateTime !Error {
+        return this.to_offset(0, is_utc: true) !>
+    }
+
+    /// Converts this instant to another timezone offset (`-1439..1439` minutes), preserving leap seconds and nanoseconds.
+    + fn to_offset(offset_minutes: int, is_utc: bool (false)) OffsetDateTime !Error {
+        if offset_minutes < -1439 || offset_minutes > 1439 {
+            throw .type("Invalid TOML timezone offset")
+        }
+        let delta_mins = offset_minutes - this.offset_minutes.to(int)
+        if delta_mins == 0 {
+            return OffsetDateTime {
+                date: this.date
+                time: this.time
+                offset_minutes: offset_minutes.to(i16)
+                is_utc: is_utc && offset_minutes == 0
+            }
+        }
+        // Shift whole-minute clock so second (including leap second 60) and nanosecond stay exact
+        let base_secs = this.date.unix_seconds() + this.time.hour.to(int) * 3600 + this.time.minute.to(int) * 60 + delta_mins * 60
+        let days = floor_div_86400(base_secs)
+        let rem = floor_mod_86400(base_secs)
+        let date = civil_from_days(days) ?? throw .type("Converted date-time is outside the valid TOML date range (0000..9999)")
+        return OffsetDateTime {
+            date: date
+            time: Time {
+                hour: (rem / 3600).to(u8)
+                minute: ((rem % 3600) / 60).to(u8)
+                second: this.time.second
+                nanosecond: this.time.nanosecond
+            }
+            offset_minutes: offset_minutes.to(i16)
+            is_utc: is_utc && offset_minutes == 0
+        }
+    }
+
+    /// Compares two offset date-times by UTC instant, returning `-1`, `0`, or `1`.
+    + fn compare(other: OffsetDateTime) int {
+        let a_sec = this.unix_seconds()
+        let b_sec = other.unix_seconds()
+        if a_sec != b_sec : return a_sec < b_sec ? -1 : 1
+        let a_leap = this.time.second == 60
+        let b_leap = other.time.second == 60
+        if a_leap != b_leap : return a_leap ? 1 : -1
+        if this.time.nanosecond != other.time.nanosecond : return this.time.nanosecond < other.time.nanosecond ? -1 : 1
+        return 0
+    }
+
+    /// Returns whether two offset date-times represent the exact same UTC instant (even if written with different offsets).
+    + fn same_instant(other: OffsetDateTime) bool {
+        return this.compare(other) == 0
+    }
+
+    /// Structural equality (date, time, offset, and `Z` vs `+00:00` representation).
     + fn equals(other: OffsetDateTime) bool $eq {
         return this.date == other.date && this.time == other.time && this.offset_minutes == other.offset_minutes && this.is_utc == other.is_utc
     }
 
-    + fn to_string() String $auto {
-        let out = ByteBuffer.new(36)
-        this.write_to(out)
-        return out.into_string()
+    + fn lt(other: OffsetDateTime) bool $lt { return this.compare(other) < 0 }
+    + fn lte(other: OffsetDateTime) bool $lte { return this.compare(other) <= 0 }
+    + fn gt(other: OffsetDateTime) bool $gt { return this.compare(other) > 0 }
+    + fn gte(other: OffsetDateTime) bool $gte { return this.compare(other) >= 0 }
+
+    /// Formats this offset date-time into `out` with zero heap allocations and returns bytes written.
+    + fn format_in(out: local mut &[u8]) uint !io.IoError {
+        let buf = [u8]{ 0 x 40 }
+        let len = this.write_slice(buf, 0)
+        if len > out.length : throw .write
+        let i: uint = 0
+        while i < len {
+            out[i] = buf[i]
+            i++
+        }
+        return len
     }
 
-    fn write_to(out: ByteBuffer) {
-        this.date.write_to(out)
-        out.write_byte('T')
-        this.time.write_to(out)
+    /// Writes this offset date-time to `out` and returns bytes written.
+    + fn format_into(out: io.Writer) uint !io.IoError {
+        let buf = [u8]{ 0 x 40 }
+        let len = this.write_slice(buf, 0)
+        match out {
+            ByteBuffer as bb => bb.write(buf.view(0, len))
+            default => io.write_all(out, buf.view(0, len)) !>
+        }
+        return len
+    }
+
+    + fn to_string() String $auto {
+        let buf = [u8]{ 0 x 40 }
+        let len = this.write_slice(buf, 0)
+        return buf.view(0, len).to_string()
+    }
+
+    fn write_slice(out: local mut &[u8], pos: uint) uint {
+        let p = this.date.write_slice(out, pos)
+        out[p++] = 'T'
+        p = this.time.write_slice(out, p)
         if this.is_utc && this.offset_minutes == 0 {
-            out.write_byte('Z')
-            return
+            out[p++] = 'Z'
+            return p
         }
         let off = this.offset_minutes.to(int)
         if off < 0 {
-            out.write_byte('-')
+            out[p++] = '-'
             off = 0 - off
         } else {
-            out.write_byte('+')
+            out[p++] = '+'
         }
-        write_padded(out, (off / 60).to(uint), 2)
-        out.write_byte(':')
-        write_padded(out, (off % 60).to(uint), 2)
+        p = write_padded_slice(out, p, (off / 60).to(uint), 2)
+        out[p++] = ':'
+        return write_padded_slice(out, p, (off % 60).to(uint), 2)
+    }
+
+    fn write_to(out: ByteBuffer) {
+        let buf = [u8]{ 0 x 40 }
+        let len = this.write_slice(buf, 0)
+        out.write(buf.view(0, len))
     }
 }
 
-fn write_padded(out: ByteBuffer, value: uint, width: uint) {
-    let digits = [u8]{ 0 x 8 }
+fn write_padded_slice(out: local mut &[u8], pos: uint, value: uint, width: uint) uint {
     let n = value
     let i = width
     while i > 0 {
         i--
-        digits[i] = ('0'.to(uint) + (n % 10)).to(u8)
+        out[pos + i] = ('0'.to(uint) + (n % 10)).to(u8)
         n /= 10
     }
-    let j: uint = 0
-    while j < width : out.write_byte(digits[j++])
+    return pos + width
+}
+
+fn floor_div_86400(secs: int) int {
+    if secs >= 0 : return secs / 86400
+    let rem = secs % 86400
+    return rem == 0 ? secs / 86400 : secs / 86400 - 1
+}
+
+fn floor_mod_86400(secs: int) uint {
+    if secs >= 0 : return (secs % 86400).to(uint)
+    let rem = secs % 86400
+    return (rem == 0 ? 0 : rem + 86400).to(uint)
+}
+
+// Howard Hinnant's proleptic Gregorian days-since-1970-01-01 conversion.
+fn days_from_civil(year: int, month: int, day: int) int {
+    let y = month <= 2 ? year - 1 : year
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let m_adj = month > 2 ? month - 3 : month + 9
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z_in: int) ?Date {
+    let z = z_in + 719468
+    let era = (z >= 0 ? z : z - 146096) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp < 10 ? mp + 3 : mp - 9
+    let year = m <= 2 ? y + 1 : y
+    if year < 0 || year > 9999 : return null
+    return Date { year: year.to(u16), month: m.to(u8), day: d.to(u8) }
 }
 
 fn days_in_month(year: uint, month: uint) uint {

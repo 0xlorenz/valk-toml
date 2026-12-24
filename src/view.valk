@@ -1,5 +1,8 @@
 use valk.json
 use valk.time
+use valk.io
+
+- type ViewPathBytes (local &[u8])
 
 // Flat-arena TOML document and zero-copy read-only `View`.
 
@@ -50,6 +53,18 @@ class DocTable {
         }
         each this.entries as entry {
             if entry.key == key : return entry.value_node
+        }
+        return 0
+    }
+
+    fn find_bytes(key: local &[u8]) u32 {
+        let idx = this.index
+        if isset(idx) {
+            let pos = idx.get(key) ! return 0
+            return this.entries[pos].value_node
+        }
+        each this.entries as entry {
+            if entry.key.view(0, entry.key.bytes).equals(key) : return entry.value_node
         }
         return 0
     }
@@ -128,6 +143,10 @@ class Doc {
 
     fn table_find(tbl_id: u32, key: String) u32 {
         return this.tables[tbl_id.to(uint)].find(key)
+    }
+
+    fn table_find_bytes(tbl_id: u32, key: local &[u8]) u32 {
+        return this.tables[tbl_id.to(uint)].find_bytes(key)
     }
 
     fn table_set(tbl_id: u32, key: String, value_node: u32) {
@@ -383,6 +402,75 @@ class Doc {
         return this.doc.table_find(n.a, key) != 0
     }
 
+    /// Looks up a TOML dotted key path (such as `"server.tls.enabled"` or `"a.\"b.c\".d"`).
+    ///
+    /// Bare dotted paths perform zero heap allocations. Returns a missing view when absent or invalid.
+    + fn get_path(path: String | local &[u8]) View {
+        match path {
+            String as s => return this.get_path_bytes(s.view(0, s.bytes))
+            ViewPathBytes as b => return this.get_path_bytes(b)
+        }
+    }
+
+    /// Looks up a TOML dotted key path and throws `.missing` when absent or invalid.
+    + fn get_path_required(path: String | local &[u8]) View !LookupError {
+        let found = this.get_path(path)
+        if found.is_missing : throw .missing
+        return found
+    }
+
+    /// Returns whether the TOML dotted key path exists inside this view.
+    + fn has_path(path: String | local &[u8]) bool {
+        return !this.get_path(path).is_missing
+    }
+
+    fn get_path_bytes(bytes: local &[u8]) View {
+        if is_simple_dotted_path(bytes) {
+            let cur = View { doc: this.doc, index: this.index }
+            let start: uint = 0
+            let i: uint = 0
+            while i <= bytes.length {
+                if i == bytes.length || bytes[i] == '.' {
+                    let n = cur.node()
+                    if n.tag != NODE_TABLE : return View { doc: this.doc, index: 0 }
+                    let child = this.doc.table_find_bytes(n.a, bytes.view(start, i - start))
+                    if child == 0 : return View { doc: this.doc, index: 0 }
+                    cur = View { doc: this.doc, index: child }
+                    start = i + 1
+                }
+                i++
+            }
+            return cur
+        }
+        let segments = parse_dotted_path_bytes(bytes) ! return View { doc: this.doc, index: 0 }
+        let cur = View { doc: this.doc, index: this.index }
+        each segments as seg {
+            cur = cur.get(seg)
+            if cur.is_missing : return cur
+        }
+        return cur
+    }
+
+    /// Iterates over every `(key, value)` pair in a table without allocating a key array.
+    + fn each_entry(cb: local fn(String, View)()) {
+        let n = this.node()
+        if n.tag != NODE_TABLE : return
+        let tbl = this.doc.tables[n.a.to(uint)]
+        each tbl.entries as entry {
+            cb(entry.key, View { doc: this.doc, index: entry.value_node })
+        }
+    }
+
+    /// Iterates over every `(item, index)` in an array without allocating.
+    + fn each_item(cb: local fn(View, uint)()) {
+        let n = this.node()
+        if n.tag != NODE_ARRAY : return
+        let arr = this.doc.arrays[n.a.to(uint)]
+        each arr.items as item_id, idx {
+            cb(View { doc: this.doc, index: item_id }, idx)
+        }
+    }
+
     /// Returns the keys of a table in insertion order, or an empty array if not a table.
     + fn keys() Array[String] {
         let out = Array[String]{}
@@ -533,5 +621,32 @@ class Doc {
     /// Decodes this view directly into `T` without creating an intermediate `json.Value`.
     + fn to_type[T](deny_unknown_fields: bool (false)) T !Error {
         return view_to[T](this, "", deny_unknown_fields) !>
+    }
+
+    /// Encodes this view directly as TOML text without materializing an intermediate `Value`.
+    + fn encode(options: EncodeOptions (.{})) String {
+        let out = ByteBuffer.new(256)
+        let path = Array[String]{}
+        write_view_root(out, this, path, options)
+        return out.into_string()
+    }
+
+    /// Writes this view encoded as TOML directly to `out` and returns the bytes written.
+    + fn encode_into(out: io.Writer, options: EncodeOptions (.{})) uint !io.IoError {
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                let path = Array[String]{}
+                write_view_root(buf, this, path, options)
+                return buf.length - before
+            }
+            default => {
+                let buf = ByteBuffer.new(256)
+                let path = Array[String]{}
+                write_view_root(buf, this, path, options)
+                io.write_all(out, buf.view(0, buf.length)) !>
+                return buf.length
+            }
+        }
     }
 }

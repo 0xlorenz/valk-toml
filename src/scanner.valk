@@ -39,13 +39,19 @@ enum ScanContainer {
     root_value
     array
     inline_table
+    inline_value
+}
+
+struct ScanFrame {
+    kind: ScanContainer
+    saved_depth: uint
 }
 
 /// A pull-based streaming TOML scanner over a `String` or borrowed `local &[u8]`.
 ///
 /// Streams TOML tokens (`Event`) in O(depth) memory without building a document tree.
 /// Enforces UTF-8 validity, TOML syntax, `max_depth`, `max_bytes`, `max_entries`, and
-/// optional `strict_v1_0` mode.
+/// optional `strict_v1_0` mode. Call `reset()` to reuse internal buffers across inputs.
 ///
 /// ```valk
 /// let scanner = toml.Scanner.new(text) ! panic(E.message)
@@ -57,7 +63,7 @@ enum ScanContainer {
 + local struct Scanner {
     - r: Reader[ScanBytes]
     - state: ScanState (ScanState.root)
-    - stack: Array[ScanContainer] (.{})
+    - stack: Array[ScanFrame] (.{})
     - table_depth: uint (0)
 
     /// Creates a streaming scanner over `text` (accepts `String`, `ByteBuffer`, or `local &[u8]`).
@@ -76,11 +82,88 @@ enum ScanContainer {
         }
     }
 
+    /// Rewinds the scanner back to the start of its current input, reusing internal buffers.
+    + fn reset() {
+        this.r.at = 0
+        this.r.line = 1
+        this.r.column = 1
+        this.r.entries = 0
+        this.r.depth = 0
+        let buf = this.r.str_buf
+        if isset(buf) : buf.clear()
+        this.state = ScanState.root
+        this.stack.clear()
+        this.table_depth = 0
+    }
+
+    /// Returns a scanner over a new `text` input (`String`, `ByteBuffer`, or `local &[u8]`)
+    /// while reusing this scanner's internal scratch buffer and stack capacity.
+    + fn reuse(text: local &[u8], max_depth: uint (DEFAULT_MAX_DEPTH), max_bytes: uint (DEFAULT_MAX_BYTES), max_entries: uint (DEFAULT_MAX_ENTRIES), strict_v1_0: bool (false)) Scanner !Error {
+        if max_bytes > 0 && text.length > max_bytes {
+            throw .syntax("TOML input exceeds the maximum byte length of " + max_bytes, 1, 1)
+        }
+        let buf = this.r.str_buf
+        if isset(buf) {
+            buf.clear()
+            if buf.size > 262_144 : buf.shrink_capacity(4096)
+        }
+        this.stack.clear()
+        return Scanner {
+            r: Reader[ScanBytes] {
+                source: text
+                length: text.length
+                max_depth: clamp_depth(max_depth)
+                max_entries: max_entries
+                strict_v1_0: strict_v1_0
+                str_buf: buf
+            }
+            stack: this.stack
+        }
+    }
+
     /// Current 1-based line number of the scanner cursor.
     + get line: uint { return this.r.line }
 
     /// Current 1-based column number of the scanner cursor.
     + get column: uint { return this.r.column }
+
+    /// Skips the next complete value (scalar, array, or inline table) after a `.key` event.
+    ///
+    /// Useful when streaming large documents and ignoring unneeded keys.
+    + fn skip_value() !Error {
+        let ev = this.next() !>
+        match ev {
+            .array_start => {
+                let nesting: uint = 1
+                while nesting > 0 {
+                    let sub = this.next() !>
+                    match sub {
+                        .array_start => nesting++
+                        .inline_table_start => nesting++
+                        .array_end => nesting--
+                        .inline_table_end => nesting--
+                        .eof => break
+                        default => {}
+                    }
+                }
+            }
+            .inline_table_start => {
+                let nesting: uint = 1
+                while nesting > 0 {
+                    let sub = this.next() !>
+                    match sub {
+                        .array_start => nesting++
+                        .inline_table_start => nesting++
+                        .array_end => nesting--
+                        .inline_table_end => nesting--
+                        .eof => break
+                        default => {}
+                    }
+                }
+            }
+            default => {}
+        }
+    }
 
     /// Reads and returns the next TOML `Event`, or `.eof` at the end of input.
     + fn next() Event !Error {
@@ -103,12 +186,14 @@ enum ScanContainer {
                     return is_array ? .array_table(path) : .table(path)
                 }
                 let path = this.r.read_key_path() !>
-                if path.length > 1 : this.r.check_depth(this.table_depth + path.length - 1) !>
+                let dotted_extra = path.length > 1 ? path.length - 1 : 0
+                if dotted_extra > 0 : this.r.check_depth(this.table_depth + dotted_extra) !>
                 this.r.skip_spaces()
                 if this.r.next() != '=' : this.r.fail("Expected '=' after a key")
                 this.r.skip_spaces()
                 this.r.add_entry() !>
-                this.stack.append(ScanContainer.root_value)
+                this.r.depth = this.table_depth + dotted_extra
+                this.stack.append(ScanFrame { kind: ScanContainer.root_value, saved_depth: this.table_depth })
                 this.state = ScanState.value
                 return .key(path)
             }
@@ -120,8 +205,8 @@ enum ScanContainer {
                 if this.r.done() : this.r.fail("An array was not closed")
                 if this.r.peek() == ']' {
                     this.r.skip_line_bytes(1)
-                    this.stack.pop_last() _
-                    this.r.depth--
+                    let frame = this.stack.pop_last() ! ScanFrame { kind: ScanContainer.array, saved_depth: 0 }
+                    this.r.depth = frame.saved_depth
                     this.finish_value() !>
                     return .array_end
                 }
@@ -134,8 +219,8 @@ enum ScanContainer {
                 let ch = this.r.peek()
                 if ch == ']' {
                     this.r.skip_line_bytes(1)
-                    this.stack.pop_last() _
-                    this.r.depth--
+                    let frame = this.stack.pop_last() ! ScanFrame { kind: ScanContainer.array, saved_depth: 0 }
+                    this.r.depth = frame.saved_depth
                     this.finish_value() !>
                     return .array_end
                 }
@@ -145,8 +230,8 @@ enum ScanContainer {
                     if this.r.done() : this.r.fail("An array was not closed")
                     if this.r.peek() == ']' {
                         this.r.skip_line_bytes(1)
-                        this.stack.pop_last() _
-                        this.r.depth--
+                        let frame = this.stack.pop_last() ! ScanFrame { kind: ScanContainer.array, saved_depth: 0 }
+                        this.r.depth = frame.saved_depth
                         this.finish_value() !>
                         return .array_end
                     }
@@ -161,17 +246,21 @@ enum ScanContainer {
                 if this.r.done() : this.r.fail("An inline table was not closed")
                 if this.r.peek() == '}' {
                     this.r.skip_line_bytes(1)
-                    this.stack.pop_last() _
-                    this.r.depth--
+                    let frame = this.stack.pop_last() ! ScanFrame { kind: ScanContainer.inline_table, saved_depth: 0 }
+                    this.r.depth = frame.saved_depth
                     this.finish_value() !>
                     return .inline_table_end
                 }
                 let path = this.r.read_key_path() !>
-                if path.length > 1 : this.r.check_depth(this.r.depth + path.length - 1) !>
+                let dotted_extra = path.length > 1 ? path.length - 1 : 0
+                let saved = this.r.depth
+                if dotted_extra > 0 : this.r.check_depth(saved + dotted_extra) !>
                 this.r.skip_spaces()
                 if this.r.next() != '=' : this.r.fail("Expected '=' after a key")
                 this.r.skip_spaces()
                 this.r.add_entry() !>
+                this.stack.append(ScanFrame { kind: ScanContainer.inline_value, saved_depth: saved })
+                this.r.depth = saved + dotted_extra
                 this.state = ScanState.value
                 return .key(path)
             }
@@ -182,8 +271,8 @@ enum ScanContainer {
                 let ch = this.r.peek()
                 if ch == '}' {
                     this.r.skip_line_bytes(1)
-                    this.stack.pop_last() _
-                    this.r.depth--
+                    let frame = this.stack.pop_last() ! ScanFrame { kind: ScanContainer.inline_table, saved_depth: 0 }
+                    this.r.depth = frame.saved_depth
                     this.finish_value() !>
                     return .inline_table_end
                 }
@@ -195,17 +284,21 @@ enum ScanContainer {
                     if this.r.peek() == '}' {
                         if this.r.strict_v1_0 : this.r.fail("Trailing commas in inline tables are not allowed in TOML 1.0")
                         this.r.skip_line_bytes(1)
-                        this.stack.pop_last() _
-                        this.r.depth--
+                        let frame = this.stack.pop_last() ! ScanFrame { kind: ScanContainer.inline_table, saved_depth: 0 }
+                        this.r.depth = frame.saved_depth
                         this.finish_value() !>
                         return .inline_table_end
                     }
                     let path = this.r.read_key_path() !>
-                    if path.length > 1 : this.r.check_depth(this.r.depth + path.length - 1) !>
+                    let dotted_extra = path.length > 1 ? path.length - 1 : 0
+                    let saved = this.r.depth
+                    if dotted_extra > 0 : this.r.check_depth(saved + dotted_extra) !>
                     this.r.skip_spaces()
                     if this.r.next() != '=' : this.r.fail("Expected '=' after a key")
                     this.r.skip_spaces()
                     this.r.add_entry() !>
+                    this.stack.append(ScanFrame { kind: ScanContainer.inline_value, saved_depth: saved })
+                    this.r.depth = saved + dotted_extra
                     this.state = ScanState.value
                     return .key(path)
                 }
@@ -223,14 +316,20 @@ enum ScanContainer {
             return
         }
         let top = this.stack[this.stack.length - 1]
-        match top {
+        match top.kind {
             ScanContainer.root_value => {
                 this.stack.pop_last() _
+                this.r.depth = top.saved_depth
                 this.r.end_of_line() !>
                 this.state = ScanState.root
             }
             ScanContainer.array => {
                 this.state = ScanState.array_next
+            }
+            ScanContainer.inline_value => {
+                this.stack.pop_last() _
+                this.r.depth = top.saved_depth
+                this.state = ScanState.inline_next
             }
             ScanContainer.inline_table => {
                 this.state = ScanState.inline_next
@@ -246,18 +345,26 @@ enum ScanContainer {
             return .string(text)
         }
         if ch == '[' {
-            this.r.depth++
-            this.r.check_depth(this.r.depth) !>
+            let saved = this.r.depth
+            this.r.depth = saved + 1
+            this.r.check_depth(this.r.depth) ! {
+                this.r.depth = saved
+                throw E
+            }
             this.r.skip_line_bytes(1)
-            this.stack.append(ScanContainer.array)
+            this.stack.append(ScanFrame { kind: ScanContainer.array, saved_depth: saved })
             this.state = ScanState.array_first
             return .array_start
         }
         if ch == '{' {
-            this.r.depth++
-            this.r.check_depth(this.r.depth) !>
+            let saved = this.r.depth
+            this.r.depth = saved + 1
+            this.r.check_depth(this.r.depth) ! {
+                this.r.depth = saved
+                throw E
+            }
             this.r.skip_line_bytes(1)
-            this.stack.append(ScanContainer.inline_table)
+            this.stack.append(ScanFrame { kind: ScanContainer.inline_table, saved_depth: saved })
             this.state = ScanState.inline_first
             return .inline_table_start
         }

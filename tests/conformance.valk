@@ -116,3 +116,68 @@ test "Nesting has a limit" {
     while i++ < 1000 : deep.write_byte('[')
     assert(!reads(deep.to_string()))
 }
+
+test "TOML 1.0 additional conformance edge cases" {
+    // Empty quoted keys, spaces around dots, sibling subtables under dotted keys, inline table dotted keys
+    let dup_empty = false
+    toml.decode("\"\" = 1\n'' = 2\n") ! {
+        // Duplicate empty key must fail
+        assert(E is .duplicate)
+        dup_empty = true
+    }
+    assert(dup_empty)
+    let ok1 = toml.decode("\"\" = 1\n[a . b]\nc = 2\n") ! { println(E.message) assert(false) return }
+    assert(ok1[""].int == 1)
+    assert(ok1["a"]["b"]["c"].int == 2)
+
+    let ok2 = toml.decode("[\"\"]\nx = 1\n") ! { println(E.message) assert(false) return }
+    assert(ok2[""]["x"].int == 1)
+
+    let ok3 = toml.decode("a.b.c = 1\n[a.d]\ne = 2\n") ! { println(E.message) assert(false) return }
+    assert(ok3["a"]["b"]["c"].int == 1)
+    assert(ok3["a"]["d"]["e"].int == 2)
+
+    let ok4 = toml.decode("t = { a.b = 1, a.c = 2 }\n") ! { println(E.message) assert(false) return }
+    assert(ok4["t"]["a"]["b"].int == 1)
+    assert(ok4["t"]["a"]["c"].int == 2)
+
+    // Exponent leading zeros, base-prefixed leading zeros, float underflow to 0.0
+    let nums = toml.decode("
+        a = 0e01
+        b = 0x00
+        c = 0o00
+        d = 0b00
+        e = 1e-400
+    ") ! { println(E.message) assert(false) return }
+    assert(nums["a"].float == 0.0)
+    assert(nums["b"].int == 0)
+    assert(nums["c"].int == 0)
+    assert(nums["d"].int == 0)
+    assert(nums["e"].float == 0.0)
+
+    // Float overflow (1e400) rejected as syntax error
+    assert(!reads("a = 1e400\n"))
+    assert(!reads("a = -1e400\n"))
+
+    // Leading/trailing dots, empty keys, lone CR, unicode bare keys rejected
+    assert(!reads(".a = 1\n"))
+    assert(!reads("a. = 1\n"))
+    assert(!reads("[.a]\n"))
+    assert(!reads("[a.]\n"))
+    assert(!reads("café = 1\n"))
+    assert(!reads("a = \"hi\rthere\"\n"))
+    assert(!reads("a = 'hi\rthere'\n"))
+    assert(!reads("a = 1 # bad\rcomment\n"))
+    assert(!reads("a = 1979-05-27  07:32:00\n")) // two spaces between date and time
+
+    // TOML 1.0 allows multiline arrays and multiline strings inside inline tables
+    toml.validate("a = { x = [\n 1,\n 2\n], s = \"\"\"\nhi\"\"\" }\n", strict_v1_0: true) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    // But rejects bare newline inside empty inline table in strict 1.0
+    let bad_empty_inline = false
+    toml.validate("a = {\n}\n", strict_v1_0: true) ! { bad_empty_inline = true }
+    assert(bad_empty_inline)
+}
