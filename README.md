@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-toml
 
 ## Quick start
 
-```rust
+```v
 use toml
 
 class Server {
@@ -42,7 +42,7 @@ fn main() {
 
 Syntax and duplicate-key errors report exact locations and caret-annotated source snippets:
 
-```rust
+```v
 toml.decode(text) ! {
     println(E.format_snippet(text))
     return
@@ -71,7 +71,7 @@ All parsing APIs accept both `String` and borrowed `local &[u8]` slices (`ByteBu
 | Encode | `toml.encode(doc)`, `encode_of(v)`, `encode_value(v)`, `write_file*` | `encode*_into(v, writer)` (`io.Writer`), `encode*_in(v, out_slice)` (`local mut &[u8]`) |
 | Reuse scratch buffers | Top-level one-shot helpers | `toml.Parser` & `toml.Encoder` with `reset()`; `Scanner.reuse(text)` & `skip_value()` |
 
-```rust
+```v
 let view = toml.read(text) ! panic(E.message)
 let port = view.get_path("server.port").int
 let host = view["server"]["host"].string
