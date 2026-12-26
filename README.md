@@ -2,7 +2,7 @@
 
 Fast, spec-compliant TOML 1.1 and 1.0 for Valk — typed config decoding, native dates, and zero-copy streaming with zero external dependencies.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
